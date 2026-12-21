@@ -1,6 +1,7 @@
 import { defaultTo, has } from "es-toolkit/compat"
 import { isFunction, isNil, isNotNil } from "es-toolkit/predicate"
 
+import { decodeMidiMessage, decodeMidiOutputMessage } from "../midi-event.js"
 import { isTauriRuntime, toErrorMessage } from "../runtime.js"
 import { NullSoundBankProvider } from "../soundbank.js"
 import { createSoundFontLibrary } from "../soundfont-library.js"
@@ -17,7 +18,10 @@ import type {
   MidiBackendKind,
   MidiInputListener,
   MidiInputPortInfo,
+  MidiOutputListener,
   MidiOutputPortInfo,
+  MidiPermissionResult,
+  MidiPermissionState,
   PlaybackScore,
   PlayerClient,
   PlayheadListener,
@@ -36,7 +40,9 @@ import type {
   TauriLocalManifestOptions,
   TrackMuteOptions,
   TrackSoloOptions,
+  WebMidiPermissionMode,
 } from "../types.js"
+import { WebMidiManager } from "../web/web-midi.js"
 
 const META_HEADER = "x-midistage-meta"
 
@@ -117,10 +123,18 @@ interface NativeMidiInputPayload {
   timestampMicros: number
 }
 
+interface NativeMidiOutputPacketPayload {
+  sampleOffset: number
+  status: number
+  data1: number
+  data2: number
+}
+
 const MIDISTAGE_MIDI_INPUT_EVENT = "midistage://midi-input"
+const MIDISTAGE_MIDI_OUTPUT_EVENT = "midistage://midi-output"
 
 interface TauriInternalsEventBridge {
-  transformCallback?: (callback: (event: { payload?: NativeMidiInputPayload }) => void) => number
+  transformCallback?: (callback: (event: { payload?: unknown }) => void) => number
 }
 
 function resolveTauriEventBridge(): TauriInternalsEventBridge | undefined {
@@ -137,6 +151,8 @@ function resolveTauriEventBridge(): TauriInternalsEventBridge | undefined {
 export interface TauriPlayerOptions {
   preferredOutputDevice?: string
   shouldEnableNativeMidi?: boolean
+  isWebMidiEnabled?: boolean
+  webMidiPermissionMode?: WebMidiPermissionMode
   soundBankProvider?: SoundBankProvider
   soundFontLibrary?: SoundFontLibrary
   resolveAssetUrl?: (input: string | URL) => string
@@ -186,7 +202,13 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
 
   const midiAttempts: CapabilityAttempt[] = []
   let activeMidiBackend: MidiBackendKind = "none"
+  let fallbackWebMidi: WebMidiManager | undefined = void 0
+  let isFallbackWebMidiPortSelected = false
   const shouldEnableMidi = defaultTo(opts.shouldEnableNativeMidi, true)
+  const isWebMidiEnabled = defaultTo(opts.isWebMidiEnabled, true)
+  const webMidiPermissionMode: WebMidiPermissionMode = !isWebMidiEnabled
+    ? "off"
+    : defaultTo(opts.webMidiPermissionMode, "lazy")
 
   if (shouldEnableMidi) {
     try {
@@ -201,6 +223,19 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         isOk: false,
         reason: toErrorMessage(error),
       })
+    }
+  }
+
+  // Independent capability fallback: if native `midir` is unavailable (e.g. older Android API < 29),
+  // gracefully probe the current WebView's Web MIDI API while keeping Rust `cpal` native audio!
+  if (activeMidiBackend === "none" && webMidiPermissionMode !== "off") {
+    const probe = await WebMidiManager.probe({
+      shouldPromptIfNeeded: webMidiPermissionMode === "eager",
+    })
+    midiAttempts.push(probe.attempt)
+    if (isNotNil(probe.manager)) {
+      fallbackWebMidi = probe.manager
+      activeMidiBackend = "web-midi"
     }
   }
 
@@ -238,8 +273,12 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
   }
   const listeners = new Set<PlayheadListener>()
   const midiInputListeners = new Set<MidiInputListener>()
+  const midiOutputListeners = new Set<MidiOutputListener>()
   let nativeMidiEventId: number | undefined = void 0
   let isSubscribingMidiEvent = false
+  let nativeMidiOutEventId: number | undefined = void 0
+  let isSubscribingMidiOutEvent = false
+  let isObservingNativeMidiOut = false
 
   const ensureNativeMidiEventListener = (): void => {
     if (isNotNil(nativeMidiEventId) || isSubscribingMidiEvent || midiInputListeners.size === 0) {
@@ -251,16 +290,16 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     }
     isSubscribingMidiEvent = true
     const handlerId = bridge.transformCallback((event) => {
-      const payload = event.payload
+      const payload = event.payload as NativeMidiInputPayload | undefined
       if (isNil(payload)) {
         return
       }
-      const msg = {
+      const msg = decodeMidiMessage({
         status: payload.status,
         data1: payload.data1,
         data2: payload.data2,
         timestampMs: payload.timestampMicros / 1000,
-      }
+      })
       for (const listener of midiInputListeners) {
         listener(msg)
       }
@@ -288,6 +327,81 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     void invoke<void>("plugin:event|unlisten", {
       event: MIDISTAGE_MIDI_INPUT_EVENT,
       eventId,
+    }).catch(() => void 0)
+  }
+
+  const ensureNativeMidiOutEventListener = (): void => {
+    if (isNotNil(nativeMidiOutEventId) || isSubscribingMidiOutEvent) {
+      return
+    }
+    const bridge = resolveTauriEventBridge()
+    if (isNil(bridge) || !isFunction(bridge.transformCallback)) {
+      return
+    }
+    isSubscribingMidiOutEvent = true
+    const handlerId = bridge.transformCallback((event) => {
+      const batch = event.payload as NativeMidiOutputPacketPayload[] | undefined
+      if (isNil(batch) || !Array.isArray(batch) || batch.length === 0) {
+        return
+      }
+      if (isNotNil(fallbackWebMidi) && fallbackWebMidi.hasSelectedPort()) {
+        fallbackWebMidi.sendPackets(batch)
+      }
+      if (midiOutputListeners.size > 0) {
+        const nowMs = Date.now()
+        for (const pkt of batch) {
+          const decoded = decodeMidiOutputMessage({
+            sampleOffset: pkt.sampleOffset,
+            status: pkt.status,
+            data1: pkt.data1,
+            data2: pkt.data2,
+            timestampMs: nowMs,
+          })
+          for (const listener of midiOutputListeners) {
+            listener(decoded)
+          }
+        }
+      }
+    })
+    void invoke<number>("plugin:event|listen", {
+      event: MIDISTAGE_MIDI_OUTPUT_EVENT,
+      target: { kind: "Any" },
+      handler: handlerId,
+    })
+      .then((eventId) => {
+        nativeMidiOutEventId = eventId
+      })
+      .catch(() => void 0)
+      .finally(() => {
+        isSubscribingMidiOutEvent = false
+      })
+  }
+
+  const unlistenNativeMidiOutEventIfIdle = (): void => {
+    if (midiOutputListeners.size > 0 || isFallbackWebMidiPortSelected || isNil(nativeMidiOutEventId)) {
+      return
+    }
+    const eventId = nativeMidiOutEventId
+    nativeMidiOutEventId = void 0
+    void invoke<void>("plugin:event|unlisten", {
+      event: MIDISTAGE_MIDI_OUTPUT_EVENT,
+      eventId,
+    }).catch(() => void 0)
+  }
+
+  const syncNativeMidiOutObservation = async (): Promise<void> => {
+    const shouldObserve = midiOutputListeners.size > 0 ? true : isFallbackWebMidiPortSelected
+    if (shouldObserve) {
+      ensureNativeMidiOutEventListener()
+    } else {
+      unlistenNativeMidiOutEventIfIdle()
+    }
+    if (shouldObserve === isObservingNativeMidiOut) {
+      return
+    }
+    isObservingNativeMidiOut = shouldObserve
+    await invoke<void>("plugin:midistage|set_observe_midi_output", {
+      isEnabled: shouldObserve,
     }).catch(() => void 0)
   }
 
@@ -497,6 +611,70 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     }
   }
 
+  const getMidiPermissionState = async (): Promise<MidiPermissionState> => {
+    if (capabilities.midi.activeBackend === "tauri-native") {
+      return "native"
+    }
+    if (isNotNil(fallbackWebMidi)) {
+      return "granted"
+    }
+    return WebMidiManager.queryPermissionState()
+  }
+
+  const requestMidiAccess = async (): Promise<MidiPermissionResult> => {
+    if (capabilities.midi.activeBackend === "tauri-native") {
+      return {
+        state: "native",
+        activeBackend: "tauri-native",
+        isReady: true,
+      }
+    }
+    if (isNotNil(fallbackWebMidi)) {
+      return {
+        state: "granted",
+        activeBackend: "web-midi",
+        isReady: true,
+      }
+    }
+    const probe = await WebMidiManager.probe({ shouldPromptIfNeeded: true })
+    capabilities.midi.attempts.push(probe.attempt)
+    if (isNotNil(probe.manager)) {
+      fallbackWebMidi = probe.manager
+      capabilities.midi.activeBackend = "web-midi"
+      return {
+        state: probe.permissionState,
+        activeBackend: "web-midi",
+        isReady: true,
+      }
+    }
+    return {
+      state: probe.permissionState,
+      activeBackend: capabilities.midi.activeBackend,
+      isReady: false,
+      reason: probe.attempt.reason,
+    }
+  }
+
+  const subscribeMidiInput = (listener: MidiInputListener): (() => void) => {
+    midiInputListeners.add(listener)
+    if (capabilities.midi.activeBackend === "tauri-native") {
+      ensureNativeMidiEventListener()
+    }
+    return () => {
+      midiInputListeners.delete(listener)
+      unlistenNativeMidiEventIfIdle()
+    }
+  }
+
+  const subscribeMidiOutput = (listener: MidiOutputListener): (() => void) => {
+    midiOutputListeners.add(listener)
+    void syncNativeMidiOutObservation()
+    return () => {
+      midiOutputListeners.delete(listener)
+      void syncNativeMidiOutObservation()
+    }
+  }
+
   return {
     getCapabilities: () => ({
       audio: {
@@ -655,8 +833,26 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         isEnabled: metroOpts.isEnabled,
         volume: defaultTo(metroOpts.volume, 0.8),
       }),
-    listMidiPorts: () => invoke<MidiOutputPortInfo[]>("plugin:midistage|list_midi_ports"),
+    getMidiPermissionState,
+    requestMidiAccess,
+    listMidiPorts: async () => {
+      if (capabilities.midi.activeBackend === "web-midi" && isNotNil(fallbackWebMidi)) {
+        return fallbackWebMidi.listPorts()
+      }
+      if (capabilities.midi.activeBackend === "none") {
+        return []
+      }
+      return invoke<MidiOutputPortInfo[]>("plugin:midistage|list_midi_ports")
+    },
     selectMidiPort: async (portId?: string) => {
+      if (capabilities.midi.activeBackend === "web-midi" && isNotNil(fallbackWebMidi)) {
+        isFallbackWebMidiPortSelected = fallbackWebMidi.selectPort(portId)
+        await syncNativeMidiOutObservation()
+        return
+      }
+      if (capabilities.midi.activeBackend === "none") {
+        return
+      }
       if (isNil(portId)) {
         await invoke<string | null>("plugin:midistage|select_midi_port", { portIndex: void 0 })
         return
@@ -670,11 +866,39 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         portIndex: matched.index,
       })
     },
-    listMidiInputPorts: () =>
-      invoke<MidiInputPortInfo[]>("plugin:midistage|list_midi_input_ports"),
+    listMidiInputPorts: async () => {
+      if (capabilities.midi.activeBackend === "web-midi" && isNotNil(fallbackWebMidi)) {
+        return fallbackWebMidi.listInputPorts()
+      }
+      if (capabilities.midi.activeBackend === "none") {
+        return []
+      }
+      return invoke<MidiInputPortInfo[]>("plugin:midistage|list_midi_input_ports")
+    },
     selectMidiInputPort: async (inputOpts?: SelectMidiInputOptions) => {
       const portId = inputOpts?.portId
       const shouldRouteToAudio = defaultTo(inputOpts?.shouldRouteToAudio, true)
+      if (capabilities.midi.activeBackend === "web-midi" && isNotNil(fallbackWebMidi)) {
+        fallbackWebMidi.selectInputPort({
+          portId,
+          onMessage: (message) => {
+            if (shouldRouteToAudio) {
+              void invoke<void>("plugin:midistage|send_live_midi", {
+                status: message.status,
+                data1: message.data1,
+                data2: message.data2,
+              }).catch(() => void 0)
+            }
+            for (const listener of midiInputListeners) {
+              listener(message)
+            }
+          },
+        })
+        return
+      }
+      if (capabilities.midi.activeBackend === "none") {
+        return
+      }
       if (isNil(portId)) {
         await invoke<string | null>("plugin:midistage|select_midi_input_port", {
           portIndex: void 0,
@@ -692,14 +916,10 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         shouldRouteToAudio,
       })
     },
-    subscribeMidiInput: (listener: MidiInputListener) => {
-      midiInputListeners.add(listener)
-      ensureNativeMidiEventListener()
-      return () => {
-        midiInputListeners.delete(listener)
-        unlistenNativeMidiEventIfIdle()
-      }
-    },
+    subscribeMidiInput,
+    onMidiIn: subscribeMidiInput,
+    subscribeMidiOutput,
+    onMidiOut: subscribeMidiOutput,
     sendLiveMidi: (message: LiveMidiMessage) =>
       invoke<void>("plugin:midistage|send_live_midi", {
         status: message.status,
@@ -727,7 +947,13 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       }
       listeners.clear()
       midiInputListeners.clear()
+      midiOutputListeners.clear()
+      isFallbackWebMidiPortSelected = false
+      if (isNotNil(fallbackWebMidi)) {
+        fallbackWebMidi.disconnectInput()
+      }
       unlistenNativeMidiEventIfIdle()
+      await syncNativeMidiOutObservation()
       await invoke<string | null>("plugin:midistage|select_midi_input_port", {
         portIndex: void 0,
         shouldRouteToAudio: false,

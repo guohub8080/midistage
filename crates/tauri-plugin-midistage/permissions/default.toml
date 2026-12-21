@@ -10,6 +10,7 @@ permissions = [
   "allow-select-midi-port",
   "allow-list-midi-input-ports",
   "allow-select-midi-input-port",
+  "allow-set-observe-midi-output",
   "allow-send-live-midi",
   "allow-set-live-soundfont",
   "allow-load-midi",

@@ -2,13 +2,15 @@ import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { defaultTo, has } from "es-toolkit/compat"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import {
   computeSha256Hex,
   computeSha256HexSync,
   createPlayer,
   createSoundFontLibrary,
+  decodeMidiMessage,
+  decodePackedMidiOutBatch,
   isTauriRuntime,
   MemorySoundBankCache,
   SplitManifestSoundBankProvider,
@@ -1153,13 +1155,11 @@ describe("midistage runtime and capability fallback", () => {
     await tauriPlayer.dispose()
   })
 
-  it("supports Tauri Rust MIDI IN direct-to-audio routing, live MIDI performance, and DrumKit synth", async () => {
+  it("supports Tauri Rust MIDI IN/OUT shortcuts (onMidiIn/onMidiOut), native permissions, and DrumKit synth", async () => {
     const tauriCalls: Array<{ cmd: string; args: unknown }> = []
-    const eventBridge: {
-      cb?: (event: {
-        payload?: { status: number; data1: number; data2: number; timestampMicros: number }
-      }) => void
-    } = {}
+    const callbacks = new Map<number, (event: { payload?: unknown }) => void>()
+    const eventNameToCbId = new Map<string, number>()
+    let nextCbId = 100
 
     // eslint-disable-next-line max-params -- Tauri 2 invoke(cmd, args) runtime mock
     const mockTauriInvoke = (async (cmd: string, args?: unknown) => {
@@ -1187,25 +1187,32 @@ describe("midistage runtime and capability fallback", () => {
         }
       }
       if (cmd === "plugin:event|listen") {
-        return 77
+        const listenArgs = args as { event: string; handler: number }
+        eventNameToCbId.set(listenArgs.event, listenArgs.handler)
+        return listenArgs.handler
       }
       return void 0
     }) as unknown as TauriInvokeFn
 
     Reflect.set(globalThis, "__TAURI_INTERNALS__", {
       invoke: mockTauriInvoke,
-      transformCallback: (
-        cb: (event: {
-          payload?: { status: number; data1: number; data2: number; timestampMicros: number }
-        }) => void,
-      ) => {
-        eventBridge.cb = cb
-        return 99
+      transformCallback: (cb: (event: { payload?: unknown }) => void) => {
+        const id = nextCbId
+        nextCbId += 1
+        callbacks.set(id, cb)
+        return id
       },
     })
 
     try {
       const player = await createPlayer()
+      expect(await player.getMidiPermissionState()).toBe("native")
+      expect(await player.requestMidiAccess()).toEqual({
+        state: "native",
+        activeBackend: "tauri-native",
+        isReady: true,
+      })
+
       await player.loadSoundFont({
         id: "expub/synth/drum-kit-808",
         kind: "synth",
@@ -1217,25 +1224,265 @@ describe("midistage runtime and capability fallback", () => {
       const inPorts = await player.listMidiInputPorts()
       expect(inPorts).toEqual([{ id: "native-midi-in-0", index: 0, name: "Yamaha P-125 USB" }])
 
-      const received: Array<{ status: number; data1: number; data2: number }> = []
-      const unsub = player.subscribeMidiInput((msg) => {
-        received.push({ status: msg.status, data1: msg.data1, data2: msg.data2 })
+      const receivedIn: Array<{ kind: string; channel: number; note?: number; velocity?: number }> =
+        []
+      const offIn = player.onMidiIn((msg) => {
+        receivedIn.push({
+          kind: msg.kind,
+          channel: msg.channel,
+          note: msg.note,
+          velocity: msg.velocity,
+        })
       })
       await player.selectMidiInputPort({ portId: "native-midi-in-0", shouldRouteToAudio: true })
 
       // Simulate native Rust midir input mirroring event to WebView UI
-      eventBridge.cb?.({
+      const inHandlerId = eventNameToCbId.get("midistage://midi-input")
+      callbacks.get(defaultTo(inHandlerId, -1))?.({
         payload: { status: 0x90, data1: 60, data2: 96, timestampMicros: 12_500 },
       })
-      expect(received).toEqual([{ status: 0x90, data1: 60, data2: 96 }])
-      unsub()
+      expect(receivedIn).toEqual([{ kind: "noteon", channel: 0, note: 60, velocity: 96 }])
+      offIn()
 
+      // Subscribe via onMidiOut -> triggers Rust set_observe_midi_output(true) and decodes batch
+      const receivedOut: Array<{
+        sampleOffset: number
+        kind: string
+        note?: number
+        velocity?: number
+      }> = []
+      const offOut = player.onMidiOut((msg) => {
+        receivedOut.push({
+          sampleOffset: msg.sampleOffset,
+          kind: msg.kind,
+          note: msg.note,
+          velocity: msg.velocity,
+        })
+      })
+      const outHandlerId = eventNameToCbId.get("midistage://midi-output")
+      callbacks.get(defaultTo(outHandlerId, -1))?.({
+        payload: [
+          { sampleOffset: 16, status: 0x92, data1: 64, data2: 110 },
+          { sampleOffset: 80, status: 0x92, data1: 64, data2: 0 },
+        ],
+      })
+      expect(receivedOut).toEqual([
+        { sampleOffset: 16, kind: "noteon", note: 64, velocity: 110 },
+        { sampleOffset: 80, kind: "noteoff", note: 64, velocity: 0 },
+      ])
+      offOut()
+
+      expect(
+        tauriCalls.some(
+          (c) =>
+            c.cmd === "plugin:midistage|set_observe_midi_output" &&
+            (c.args as { isEnabled?: boolean })?.isEnabled === true,
+        ),
+      ).toBe(true)
+      expect(
+        tauriCalls.some(
+          (c) =>
+            c.cmd === "plugin:midistage|set_observe_midi_output" &&
+            (c.args as { isEnabled?: boolean })?.isEnabled === false,
+        ),
+      ).toBe(true)
       expect(tauriCalls.some((c) => c.cmd === "plugin:midistage|select_midi_input_port")).toBe(true)
       expect(tauriCalls.some((c) => c.cmd === "plugin:midistage|set_live_soundfont")).toBe(true)
       expect(tauriCalls.some((c) => c.cmd === "plugin:midistage|send_live_midi")).toBe(true)
       await player.dispose()
     } finally {
       Reflect.deleteProperty(globalThis, "__TAURI_INTERNALS__")
+    }
+  })
+
+  it("defers Web MIDI browser permission prompt by default (lazy), supports requestMidiAccess(), and falls back cleanly on Tauri", async () => {
+    // 1. Verify decoded MIDI helpers & packed 8-byte WASM batch unpacking
+    expect(decodeMidiMessage({ status: 0x90, data1: 60, data2: 100, timestampMs: 1 })).toMatchObject({
+      kind: "noteon",
+      channel: 0,
+      note: 60,
+      velocity: 100,
+    })
+    expect(decodeMidiMessage({ status: 0x90, data1: 60, data2: 0, timestampMs: 1 })).toMatchObject({
+      kind: "noteoff",
+      channel: 0,
+      note: 60,
+      velocity: 0,
+    })
+    expect(decodeMidiMessage({ status: 0xb2, data1: 64, data2: 127, timestampMs: 1 })).toMatchObject({
+      kind: "cc",
+      channel: 2,
+      controller: 64,
+      value: 127,
+    })
+    expect(decodeMidiMessage({ status: 0xe0, data1: 0, data2: 64, timestampMs: 1 })).toMatchObject({
+      kind: "pitchbend",
+      channel: 0,
+      value: 8192,
+    })
+
+    const packedBuf = new ArrayBuffer(16)
+    const packedView = new DataView(packedBuf)
+    packedView.setUint32(0, 24, true)
+    packedView.setUint8(4, 0x91)
+    packedView.setUint8(5, 67)
+    packedView.setUint8(6, 88)
+    packedView.setUint32(8, 96, true)
+    packedView.setUint8(12, 0xc1)
+    packedView.setUint8(13, 40)
+    packedView.setUint8(14, 0)
+    const unpacked = decodePackedMidiOutBatch({ buffer: packedBuf, timestampMs: 5 })
+    expect(unpacked.map((m) => ({ sampleOffset: m.sampleOffset, kind: m.kind, note: m.note, value: m.value }))).toEqual([
+      { sampleOffset: 24, kind: "noteon", note: 67, value: void 0 },
+      { sampleOffset: 96, kind: "program", note: void 0, value: 40 },
+    ])
+
+    // 2. Mock browser navigator with lazy permission state = "prompt"
+    const sentWebMidiOut: number[][] = []
+    let mockPermState: "prompt" | "granted" | "denied" = "prompt"
+    let requestMidiCalls = 0
+    const mockInputPort = {
+      id: "web-in-0",
+      name: "USB MIDI Controller",
+      onmidimessage: null as ((ev: { data?: Uint8Array; timeStamp?: number }) => void) | null,
+    }
+    const mockOutputPort = {
+      id: "web-out-0",
+      name: "Roland Digital Piano",
+      send: (data: number[] | Uint8Array) => {
+        sentWebMidiOut.push(Array.from(data))
+      },
+    }
+    const mockAccess = {
+      inputs: { values: () => [mockInputPort].values() },
+      outputs: { values: () => [mockOutputPort].values() },
+    }
+    const mockNavigator = {
+      permissions: {
+        query: async () => ({ state: mockPermState }),
+      },
+      requestMIDIAccess: async () => {
+        requestMidiCalls += 1
+        if (mockPermState === "denied") {
+          throw new Error("SecurityError: MIDI permission denied")
+        }
+        mockPermState = "granted"
+        return mockAccess
+      },
+    }
+    vi.stubGlobal("navigator", mockNavigator)
+
+    try {
+      // Lazy mode MUST NOT trigger requestMIDIAccess popup on startup when state is "prompt"!
+      const webPlayer = await createWebPlayer()
+      expect(requestMidiCalls).toBe(0)
+      expect(await webPlayer.getMidiPermissionState()).toBe("prompt")
+      expect(webPlayer.getCapabilities().midi.activeBackend).toBe("none")
+
+      // Explicit user-gesture requestMidiAccess() requests permission and attaches Web MIDI cleanly
+      const grantRes = await webPlayer.requestMidiAccess()
+      expect(requestMidiCalls).toBe(1)
+      expect(grantRes).toEqual({
+        state: "granted",
+        activeBackend: "web-midi",
+        isReady: true,
+      })
+      expect(await webPlayer.getMidiPermissionState()).toBe("granted")
+      expect(webPlayer.getCapabilities().midi.activeBackend).toBe("web-midi")
+
+      const webInEvents: Array<{ kind: string; note?: number; velocity?: number }> = []
+      const offWebIn = webPlayer.onMidiIn((e) => {
+        webInEvents.push({ kind: e.kind, note: e.note, velocity: e.velocity })
+      })
+      await webPlayer.selectMidiInputPort({ portId: "web-in-0", shouldRouteToAudio: true })
+      mockInputPort.onmidimessage?.({ data: new Uint8Array([0x90, 72, 105]), timeStamp: 42 })
+      expect(webInEvents).toEqual([{ kind: "noteon", note: 72, velocity: 105 }])
+      offWebIn()
+      await webPlayer.dispose()
+
+      // When permission is ALREADY "granted", startup silently connects with zero prompt!
+      const autoGrantedPlayer = await createWebPlayer()
+      expect(autoGrantedPlayer.getCapabilities().midi.activeBackend).toBe("web-midi")
+      expect(await autoGrantedPlayer.getMidiPermissionState()).toBe("granted")
+      await autoGrantedPlayer.dispose()
+
+      // When Tauri native audio succeeds but native midir fails, falls back independently to WebView Web MIDI!
+      const tauriCalls: Array<{ cmd: string; args: unknown }> = []
+      const callbacks = new Map<number, (event: { payload?: unknown }) => void>()
+      const eventNameToCbId = new Map<string, number>()
+      let nextCbId = 200
+      // eslint-disable-next-line max-params -- Tauri 2 invoke(cmd, args) runtime mock
+      const mockTauriInvoke = (async (cmd: string, args?: unknown) => {
+        tauriCalls.push({ cmd, args })
+        if (cmd === "plugin:midistage|init_audio") {
+          return { isReady: true, sampleRate: 48_000, attempts: [{ backend: "cpal", isOk: true }] }
+        }
+        if (cmd === "plugin:midistage|init_midi") {
+          return {
+            isReady: false,
+            ports: [],
+            attempts: [{ backend: "tauri-native-midir", isOk: false, reason: "android_api_below_29" }],
+          }
+        }
+        if (cmd === "plugin:event|listen") {
+          const listenArgs = args as { event: string; handler: number }
+          eventNameToCbId.set(listenArgs.event, listenArgs.handler)
+          return listenArgs.handler
+        }
+        return void 0
+      }) as unknown as TauriInvokeFn
+
+      Reflect.set(globalThis, "__TAURI_INTERNALS__", {
+        invoke: mockTauriInvoke,
+        transformCallback: (cb: (event: { payload?: unknown }) => void) => {
+          const id = nextCbId
+          nextCbId += 1
+          callbacks.set(id, cb)
+          return id
+        },
+      })
+      try {
+        const hybridPlayer = await createPlayer()
+        const caps = hybridPlayer.getCapabilities()
+        expect(caps.audio.activeBackend).toBe("tauri-native")
+        expect(caps.midi.activeBackend).toBe("web-midi")
+        expect(await hybridPlayer.getMidiPermissionState()).toBe("granted")
+
+        // Web MIDI input routes into Rust `send_live_midi` + fires `onMidiIn`
+        const hybridIn: number[] = []
+        const offHybridIn = hybridPlayer.onMidiIn((m) => {
+          if (m.kind === "noteon") {
+            hybridIn.push(defaultTo(m.note, -1))
+          }
+        })
+        await hybridPlayer.selectMidiInputPort({ portId: "web-in-0", shouldRouteToAudio: true })
+        mockInputPort.onmidimessage?.({ data: new Uint8Array([0x90, 62, 99]), timeStamp: 10 })
+        expect(hybridIn).toEqual([62])
+        expect(tauriCalls.some((c) => c.cmd === "plugin:midistage|send_live_midi")).toBe(true)
+        offHybridIn()
+
+        // Selecting Web MIDI output enables Rust observe mirroring and forwards batches to Web MIDI output!
+        await hybridPlayer.selectMidiPort("web-out-0")
+        const outHandlerId = eventNameToCbId.get("midistage://midi-output")
+        callbacks.get(defaultTo(outHandlerId, -1))?.({
+          payload: [{ sampleOffset: 0, status: 0x90, data1: 65, data2: 100 }],
+        })
+        expect(sentWebMidiOut).toEqual([[0x90, 65, 100]])
+        await hybridPlayer.dispose()
+      } finally {
+        Reflect.deleteProperty(globalThis, "__TAURI_INTERNALS__")
+      }
+
+      // Denied permission returns state: "denied" cleanly without crashing
+      mockPermState = "denied"
+      const deniedPlayer = await createWebPlayer()
+      expect(await deniedPlayer.getMidiPermissionState()).toBe("denied")
+      const deniedRes = await deniedPlayer.requestMidiAccess()
+      expect(deniedRes.isReady).toBe(false)
+      expect(deniedRes.state).toBe("denied")
+      await deniedPlayer.dispose()
+    } finally {
+      vi.unstubAllGlobals()
     }
   })
 

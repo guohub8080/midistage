@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -13,8 +13,8 @@ use midistage_core::{
 };
 
 use crate::error::{
-    CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiInputMessage, NativeMidiPortInfo,
-    NativeMidiStatus,
+    CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiInputMessage,
+    NativeMidiOutputPacket, NativeMidiPortInfo, NativeMidiStatus,
 };
 use crate::native_midi::{NativeMidiInputRouter, NativeMidiRouter};
 
@@ -169,11 +169,15 @@ pub struct NativeMidiStage {
     audio_cmd_tx: Sender<AudioCommand>,
     host_ctrl_tx: Sender<HostControl>,
     host_thread: Option<JoinHandle<()>>,
+    midi_fanout_thread: Option<JoinHandle<()>>,
     snapshot: Arc<Mutex<PlayheadSnapshot>>,
     audio_status: Arc<Mutex<NativeAudioStatus>>,
     device_switch_gen: Arc<AtomicU64>,
     midi_router: Mutex<Option<NativeMidiRouter>>,
     midi_in_router: NativeMidiInputRouter,
+    midi_out_ui_tx: Arc<Mutex<Option<Sender<Vec<NativeMidiOutputPacket>>>>>,
+    is_midi_out_port_selected: AtomicBool,
+    is_observing_midi_out: AtomicBool,
 }
 
 impl NativeMidiStage {
@@ -187,13 +191,24 @@ impl NativeMidiStage {
         let snapshot_for_thread = Arc::clone(&snapshot);
 
         // Start optional hardware MIDI router independently (audio never fails just because MIDI failed).
-        let (midi_router, midi_tx) = match NativeMidiRouter::start() {
+        let (midi_router, hw_midi_tx) = match NativeMidiRouter::start() {
             Ok((router, _status)) => {
                 let tx = router.packet_sender();
                 (Some(router), Some(tx))
             }
             Err(_) => (None, None),
         };
+
+        // Background non-blocking fanout thread: prioritizes hardware `midir` MIDI OUT and optionally
+        // mirrors outgoing batches to WebView UI observers (`onMidiOut`) without ever blocking `cpal`.
+        let (fanout_tx, fanout_rx) = bounded::<Vec<RawMidiPacket>>(64);
+        let midi_out_ui_tx: Arc<Mutex<Option<Sender<Vec<NativeMidiOutputPacket>>>>> =
+            Arc::new(Mutex::new(None));
+        let ui_tx_for_fanout = Arc::clone(&midi_out_ui_tx);
+        let midi_fanout_thread = thread::Builder::new()
+            .name("midistage-midi-out-fanout".to_owned())
+            .spawn(move || midi_out_fanout_loop(fanout_rx, hw_midi_tx, ui_tx_for_fanout))
+            .map_err(|err| NativeError::Midi(err.to_string()))?;
 
         let device_switch_gen = Arc::new(AtomicU64::new(0));
         let gen_for_thread = Arc::clone(&device_switch_gen);
@@ -207,7 +222,7 @@ impl NativeMidiStage {
                     host_ctrl_rx,
                     init_tx,
                     snapshot_for_thread,
-                    midi_tx,
+                    Some(fanout_tx),
                     gen_for_thread,
                 );
             })
@@ -219,12 +234,24 @@ impl NativeMidiStage {
             audio_cmd_tx,
             host_ctrl_tx,
             host_thread: Some(host_thread),
+            midi_fanout_thread: Some(midi_fanout_thread),
             snapshot,
             audio_status: Arc::new(Mutex::new(status)),
             device_switch_gen,
             midi_router: Mutex::new(midi_router),
             midi_in_router: NativeMidiInputRouter::new(),
+            midi_out_ui_tx,
+            is_midi_out_port_selected: AtomicBool::new(false),
+            is_observing_midi_out: AtomicBool::new(false),
         })
+    }
+
+    fn sync_emit_external_midi(&self) {
+        let should_emit = self.is_midi_out_port_selected.load(Ordering::Relaxed)
+            || self.is_observing_midi_out.load(Ordering::Relaxed);
+        let _ = self
+            .audio_cmd_tx
+            .send(AudioCommand::SetEmitExternalMidi(should_emit));
     }
 
     pub fn audio_status(&self) -> NativeAudioStatus {
@@ -299,10 +326,30 @@ impl NativeMidiStage {
                 None => return Err(NativeError::Midi("native MIDI router unavailable".to_owned())),
             }
         };
-        let _ = self
-            .audio_cmd_tx
-            .send(AudioCommand::SetEmitExternalMidi(selected.is_some()));
+        self.is_midi_out_port_selected
+            .store(selected.is_some(), Ordering::Relaxed);
+        self.sync_emit_external_midi();
         Ok(selected)
+    }
+
+    /// Attaches or detaches a non-blocking observer channel for outgoing engine MIDI batches
+    /// (used by JS `onMidiOut` and Tauri->WebMIDI fallback without ever blocking real-time audio).
+    pub fn set_midi_output_observer(
+        &self,
+        observer_tx: Option<Sender<Vec<NativeMidiOutputPacket>>>,
+    ) -> Result<(), NativeError> {
+        let is_enabled = observer_tx.is_some();
+        {
+            let mut guard = self
+                .midi_out_ui_tx
+                .lock()
+                .map_err(|_| NativeError::Midi("MIDI output observer lock poisoned".to_owned()))?;
+            *guard = observer_tx;
+        }
+        self.is_observing_midi_out
+            .store(is_enabled, Ordering::Relaxed);
+        self.sync_emit_external_midi();
+        Ok(())
     }
 
     pub fn list_midi_input_ports(&self) -> Result<Vec<NativeMidiPortInfo>, NativeError> {
@@ -707,9 +754,44 @@ impl NativeMidiStage {
 
 impl Drop for NativeMidiStage {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.midi_out_ui_tx.lock() {
+            *guard = None;
+        }
         let _ = self.host_ctrl_tx.send(HostControl::Shutdown);
         if let Some(handle) = self.host_thread.take() {
             let _ = handle.join();
+        }
+        if let Some(handle) = self.midi_fanout_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn midi_out_fanout_loop(
+    fanout_rx: Receiver<Vec<RawMidiPacket>>,
+    hw_midi_tx: Option<Sender<Vec<RawMidiPacket>>>,
+    ui_observer_tx: Arc<Mutex<Option<Sender<Vec<NativeMidiOutputPacket>>>>>,
+) {
+    while let Ok(packets) = fanout_rx.recv() {
+        if packets.is_empty() {
+            continue;
+        }
+        // Snapshot optional UI observer first (cheap Arc/Sender clone) only if active.
+        let maybe_ui_tx = ui_observer_tx.lock().ok().and_then(|guard| guard.clone());
+        if let Some(ui_tx) = maybe_ui_tx {
+            let ui_packets: Vec<NativeMidiOutputPacket> = packets
+                .iter()
+                .map(|pkt| NativeMidiOutputPacket {
+                    sample_offset: pkt.sample_offset,
+                    status: pkt.status,
+                    data1: pkt.data1,
+                    data2: pkt.data2,
+                })
+                .collect();
+            let _ = ui_tx.try_send(ui_packets);
+        }
+        if let Some(ref hw_tx) = hw_midi_tx {
+            let _ = hw_tx.try_send(packets);
         }
     }
 }
@@ -1226,5 +1308,66 @@ fn write_interleaved_f32(data: &mut [f32], channels: usize, left: &[f32], right:
         for ch in 2..channels {
             data[base + ch] = 0.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_out_fanout_delivers_to_both_hardware_and_ui_observer() {
+        let (fanout_tx, fanout_rx) = bounded::<Vec<RawMidiPacket>>(8);
+        let (hw_tx, hw_rx) = bounded::<Vec<RawMidiPacket>>(8);
+        let (ui_tx, ui_rx) = bounded::<Vec<NativeMidiOutputPacket>>(8);
+        let ui_slot = Arc::new(Mutex::new(Some(ui_tx)));
+        let ui_slot_clone = Arc::clone(&ui_slot);
+
+        let handle = thread::spawn(move || {
+            midi_out_fanout_loop(fanout_rx, Some(hw_tx), ui_slot_clone);
+        });
+
+        let batch = vec![
+            RawMidiPacket {
+                sample_offset: 12,
+                status: 0x90,
+                data1: 60,
+                data2: 104,
+            },
+            RawMidiPacket {
+                sample_offset: 64,
+                status: 0x80,
+                data1: 60,
+                data2: 0,
+            },
+        ];
+        fanout_tx.send(batch.clone()).expect("send batch");
+
+        let hw_received = hw_rx.recv().expect("hardware MIDI batch");
+        assert_eq!(hw_received.len(), 2);
+        assert_eq!(hw_received[0].data1, 60);
+
+        let ui_received = ui_rx.recv().expect("UI MIDI output batch");
+        assert_eq!(ui_received.len(), 2);
+        assert_eq!(
+            ui_received[0],
+            NativeMidiOutputPacket {
+                sample_offset: 12,
+                status: 0x90,
+                data1: 60,
+                data2: 104,
+            }
+        );
+
+        // Detach UI observer: hardware still works, UI receives nothing further.
+        if let Ok(mut guard) = ui_slot.lock() {
+            *guard = None;
+        }
+        fanout_tx.send(batch).expect("send second batch");
+        assert_eq!(hw_rx.recv().expect("second hw batch").len(), 2);
+        assert!(ui_rx.try_recv().is_err());
+
+        drop(fanout_tx);
+        handle.join().expect("fanout thread exits cleanly");
     }
 }

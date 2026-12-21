@@ -1,12 +1,14 @@
 import { defaultTo, has } from "es-toolkit/compat"
 import { isFunction, isNil, isNotNil } from "es-toolkit/predicate"
 
+import { decodeMidiMessage } from "../midi-event.js"
 import { toErrorMessage } from "../runtime.js"
 import type {
   CapabilityAttempt,
   MidiInputListener,
   MidiInputPortInfo,
   MidiOutputPortInfo,
+  MidiPermissionState,
 } from "../types.js"
 
 interface WebMidiOutputLike {
@@ -36,8 +38,30 @@ interface WebMidiAccessLike {
   }
 }
 
+interface BrowserPermissionStatusLike {
+  state?: string
+}
+
+interface BrowserPermissionsLike {
+  query?: (descriptor: {
+    name: string
+    // eslint-disable-next-line @typescript-eslint/naming-convention -- W3C Permissions MIDI descriptor `sysex` is fixed by spec
+    sysex?: boolean
+  }) => Promise<BrowserPermissionStatusLike>
+}
+
+export interface WebMidiProbeOptions {
+  /**
+   * When `false` (default in `"lazy"` startup mode), only attaches Web MIDI silently if browser
+   * permission is already `"granted"` and avoids triggering an unsolicited permission popup.
+   * When `true` (explicit `requestMidiAccess()` or `"eager"` mode), calls `navigator.requestMIDIAccess()`.
+   */
+  shouldPromptIfNeeded?: boolean
+}
+
 export interface WebMidiProbeResult {
   manager?: WebMidiManager
+  permissionState: MidiPermissionState
   attempt: CapabilityAttempt
 }
 
@@ -50,14 +74,54 @@ export class WebMidiManager {
     this.#access = access
   }
 
-  static async probe(): Promise<WebMidiProbeResult> {
+  static hasApiSupport(): boolean {
+    const nav = globalThis.navigator
+    if (isNil(nav) || !has(nav, "requestMIDIAccess")) {
+      return false
+    }
+    return isFunction(Reflect.get(nav, "requestMIDIAccess"))
+  }
+
+  static async queryPermissionState(): Promise<MidiPermissionState> {
+    if (!WebMidiManager.hasApiSupport()) {
+      return "unsupported"
+    }
+    const nav = globalThis.navigator
+    if (isNotNil(nav) && has(nav, "permissions")) {
+      const permissions = Reflect.get(nav, "permissions") as unknown as
+        | BrowserPermissionsLike
+        | undefined
+      if (isNotNil(permissions) && isFunction(permissions.query)) {
+        try {
+          // eslint-disable-next-line @typescript-eslint/naming-convention -- W3C Permissions MIDI descriptor `sysex` is fixed by spec
+          const status = await permissions.query({ name: "midi", sysex: false })
+          if (status.state === "granted") {
+            return "granted"
+          }
+          if (status.state === "denied") {
+            return "denied"
+          }
+          if (status.state === "prompt") {
+            return "prompt"
+          }
+        } catch {
+          // Some browsers expose requestMIDIAccess without Permissions API "midi" query support.
+        }
+      }
+    }
+    return "prompt"
+  }
+
+  static async probe(options?: WebMidiProbeOptions): Promise<WebMidiProbeResult> {
     const nav = globalThis.navigator
     if (isNil(nav) || !has(nav, "requestMIDIAccess")) {
       return {
+        permissionState: "unsupported",
         attempt: {
           backend: "web-midi",
           isOk: false,
-          reason: "web_midi_unsupported: navigator.requestMIDIAccess is unavailable (e.g. Safari/WKWebView or non-browser)",
+          reason:
+            "web_midi_unsupported: navigator.requestMIDIAccess is unavailable (e.g. Safari/WKWebView or non-browser)",
         },
       }
     }
@@ -65,6 +129,7 @@ export class WebMidiManager {
     const requestFn = Reflect.get(nav, "requestMIDIAccess")
     if (!isFunction(requestFn)) {
       return {
+        permissionState: "unsupported",
         attempt: {
           backend: "web-midi",
           isOk: false,
@@ -73,22 +138,56 @@ export class WebMidiManager {
       }
     }
 
+    const shouldPromptIfNeeded = defaultTo(options?.shouldPromptIfNeeded, true)
+    if (!shouldPromptIfNeeded) {
+      const permState = await WebMidiManager.queryPermissionState()
+      if (permState === "denied") {
+        return {
+          permissionState: "denied",
+          attempt: {
+            backend: "web-midi",
+            isOk: false,
+            reason: "web_midi_denied: browser MIDI permission was denied",
+          },
+        }
+      }
+      if (permState !== "granted") {
+        return {
+          permissionState: permState,
+          attempt: {
+            backend: "web-midi",
+            isOk: false,
+            reason:
+              "web_midi_permission_prompt_deferred: call requestMidiAccess() on user gesture to request browser MIDI permission",
+          },
+        }
+      }
+    }
+
     try {
       // eslint-disable-next-line @typescript-eslint/naming-convention -- W3C Web MIDI MIDIOptions.sysex property is fixed by spec
       const access = (await requestFn.call(nav, { sysex: false })) as WebMidiAccessLike
       return {
         manager: new WebMidiManager(access),
+        permissionState: "granted",
         attempt: {
           backend: "web-midi",
           isOk: true,
         },
       }
     } catch (error: unknown) {
+      const queried = await WebMidiManager.queryPermissionState()
+      const errMsg = toErrorMessage(error)
+      const lower = errMsg.toLowerCase()
+      const deniedKeywords = ["denied", "notallowed", "securityerror", "permission"]
+      const isDeniedError =
+        queried === "denied" ? true : deniedKeywords.some((kw) => lower.includes(kw))
       return {
+        permissionState: isDeniedError ? "denied" : queried,
         attempt: {
           backend: "web-midi",
           isOk: false,
-          reason: `web_midi_denied_or_failed: ${toErrorMessage(error)}`,
+          reason: `web_midi_denied_or_failed: ${errMsg}`,
         },
       }
     }
@@ -172,21 +271,37 @@ export class WebMidiManager {
           }
           const cmd = status & 0xf0
           const data1 = defaultTo(data[1], 0) & 0x7f
-          const data2 =
-            cmd === 0xc0 || cmd === 0xd0 ? 0 : defaultTo(data[2], 0) & 0x7f
+          const data2 = cmd === 0xc0 || cmd === 0xd0 ? 0 : defaultTo(data[2], 0) & 0x7f
           if (isFunction(args.onMessage)) {
-            args.onMessage({
-              status,
-              data1,
-              data2,
-              timestampMs: defaultTo(event.timeStamp, Date.now()),
-            })
+            args.onMessage(
+              decodeMidiMessage({
+                status,
+                data1,
+                data2,
+                timestampMs: defaultTo(event.timeStamp, Date.now()),
+              }),
+            )
           }
         }
         return true
       }
     }
     throw new Error(`Web MIDI input port not found: ${args.portId}`)
+  }
+
+  sendPackets(packets: readonly { status: number; data1: number; data2: number }[]): void {
+    const target = this.#selectedOutput
+    if (isNil(target)) {
+      return
+    }
+    for (const pkt of packets) {
+      const statusHi = pkt.status & 0xf0
+      if (statusHi === 0xc0 || statusHi === 0xd0) {
+        target.send([pkt.status, pkt.data1])
+      } else {
+        target.send([pkt.status, pkt.data1, pkt.data2])
+      }
+    }
   }
 
   sendPackedBatch(buffer: ArrayBuffer): void {

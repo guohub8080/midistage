@@ -468,6 +468,32 @@ export interface PlayheadSnapshot {
 export type AudioBackendKind = "tauri-native" | "web-wasm-worklet" | "silent-clock"
 export type MidiBackendKind = "tauri-native" | "web-midi" | "none"
 
+export type MidiPermissionState =
+  | "native"
+  | "granted"
+  | "prompt"
+  | "denied"
+  | "unsupported"
+
+export interface MidiPermissionResult {
+  state: MidiPermissionState
+  activeBackend: MidiBackendKind
+  isReady: boolean
+  reason?: string
+}
+
+export type WebMidiPermissionMode = "lazy" | "eager" | "off"
+
+export type MidiMessageKind =
+  | "noteon"
+  | "noteoff"
+  | "poly_aftertouch"
+  | "cc"
+  | "program"
+  | "channel_aftertouch"
+  | "pitchbend"
+  | "other"
+
 export interface CapabilityAttempt {
   backend: string
   isOk: boolean
@@ -501,9 +527,27 @@ export interface MidiInputMessage {
   data1: number
   data2: number
   timestampMs: number
+  /** Decoded high-level MIDI message kind (`noteon` with velocity 0 is normalized to `noteoff`). */
+  kind: MidiMessageKind
+  /** Zero-based MIDI channel `0..15`. */
+  channel: number
+  /** MIDI note number `0..127` for `noteon` / `noteoff` / `poly_aftertouch`. */
+  note?: number
+  /** Note velocity `0..127` for `noteon` / `noteoff` (or pressure for `poly_aftertouch`). */
+  velocity?: number
+  /** CC controller number `0..127` when `kind === "cc"`. */
+  controller?: number
+  /** Decoded value: CC value (`0..127`), program (`0..127`), pressure (`0..127`), or 14-bit pitch bend (`0..16383`). */
+  value?: number
+}
+
+export interface MidiOutputMessage extends MidiInputMessage {
+  /** Sample offset within the rendered audio block (`0` when not block-scheduled). */
+  sampleOffset: number
 }
 
 export type MidiInputListener = (message: MidiInputMessage) => void
+export type MidiOutputListener = (message: MidiOutputMessage) => void
 
 export interface SelectMidiInputOptions {
   /** Input port ID from `listMidiInputPorts()`, or omit to disconnect. */
@@ -676,11 +720,18 @@ export interface PlayerClient {
   setTrackMute: (options: TrackMuteOptions) => Promise<void>
   setTrackSolo: (options: TrackSoloOptions) => Promise<void>
   setMetronome: (options: MetronomeOptions) => Promise<void>
+  getMidiPermissionState: () => Promise<MidiPermissionState>
+  requestMidiAccess: () => Promise<MidiPermissionResult>
   listMidiPorts: () => Promise<MidiOutputPortInfo[]>
   selectMidiPort: (portId?: string) => Promise<void>
   listMidiInputPorts: () => Promise<MidiInputPortInfo[]>
   selectMidiInputPort: (options?: SelectMidiInputOptions) => Promise<void>
   subscribeMidiInput: (listener: MidiInputListener) => () => void
+  /** Ergonomic shortcut for `subscribeMidiInput`: observes incoming hardware MIDI events (decoded). */
+  onMidiIn: (listener: MidiInputListener) => () => void
+  subscribeMidiOutput: (listener: MidiOutputListener) => () => void
+  /** Ergonomic shortcut for `subscribeMidiOutput`: observes outgoing playback MIDI events (decoded, non-blocking). */
+  onMidiOut: (listener: MidiOutputListener) => () => void
   sendLiveMidi: (message: LiveMidiMessage) => Promise<void>
   setLiveSoundFont: (options: LiveSoundFontBindingOptions) => Promise<void>
   getPlayhead: () => Promise<PlayheadSnapshot>
@@ -699,6 +750,14 @@ export interface WebPlayerOptions {
   /** Optional URL resolver (drop-in for ExPubBook `resolveExPubBookAssetUrl`). */
   resolveAssetUrl?: (input: string | URL) => string
   isWebMidiEnabled?: boolean
+  /**
+   * Controls browser Web MIDI permission (`navigator.requestMIDIAccess`) behavior when falling back to Web MIDI:
+   * - `"lazy"` (default): silently checks `navigator.permissions.query({ name: "midi" })` at startup;
+   *   auto-connects with zero popup if already `"granted"`, otherwise waits for an explicit `requestMidiAccess()`.
+   * - `"eager"`: calls `navigator.requestMIDIAccess()` immediately during `createPlayer()`.
+   * - `"off"`: disables Web MIDI completely.
+   */
+  webMidiPermissionMode?: WebMidiPermissionMode
   probeTimeoutMs?: number
 }
 

@@ -7,6 +7,7 @@ const COMMANDS: &[&str] = &[
     "select_midi_port",
     "list_midi_input_ports",
     "select_midi_input_port",
+    "set_observe_midi_output",
     "send_live_midi",
     "set_live_soundfont",
     "load_midi",

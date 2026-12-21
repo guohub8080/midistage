@@ -15,7 +15,8 @@ use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::error::{
-    NativeAudioStatus, NativeError, NativeMidiInputMessage, NativeMidiPortInfo, NativeMidiStatus,
+    NativeAudioStatus, NativeError, NativeMidiInputMessage, NativeMidiOutputPacket,
+    NativeMidiPortInfo, NativeMidiStatus,
 };
 use crate::native_audio::NativeMidiStage;
 
@@ -1026,6 +1027,29 @@ fn select_midi_input_port<R: Runtime>(
 }
 
 #[tauri::command]
+fn set_observe_midi_output<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, PluginState>,
+    is_enabled: bool,
+) -> Result<(), NativeError> {
+    let ui_tx = if is_enabled {
+        let (tx, rx) = crossbeam_channel::bounded::<Vec<NativeMidiOutputPacket>>(128);
+        let app_clone = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("midistage-midi-out-ui".to_owned())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    let _ = app_clone.emit("midistage://midi-output", batch);
+                }
+            });
+        Some(tx)
+    } else {
+        None
+    };
+    state.with_stage(|stage| stage.set_midi_output_observer(ui_tx))
+}
+
+#[tauri::command]
 fn send_live_midi(
     state: State<'_, PluginState>,
     status: u8,
@@ -1059,6 +1083,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             select_midi_port,
             list_midi_input_ports,
             select_midi_input_port,
+            set_observe_midi_output,
             send_live_midi,
             set_live_soundfont,
             load_midi,

@@ -6,8 +6,8 @@ pub mod native_midi;
 pub mod plugin;
 
 pub use error::{
-    CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiInputMessage, NativeMidiPortInfo,
-    NativeMidiStatus,
+    CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiInputMessage,
+    NativeMidiOutputPacket, NativeMidiPortInfo, NativeMidiStatus,
 };
 pub use native_audio::NativeMidiStage;
 pub use native_midi::{NativeMidiInputRouter, NativeMidiRouter};

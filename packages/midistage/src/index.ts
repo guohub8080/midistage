@@ -33,6 +33,11 @@ export type {
   SoundFontLibraryOptions,
   SoundFontLibraryStats,
 } from "./soundfont-library.js"
+export {
+  decodeMidiMessage,
+  decodeMidiOutputMessage,
+  decodePackedMidiOutBatch,
+} from "./midi-event.js"
 export { computeSha256Hex, computeSha256HexSync } from "./sha256.js"
 export { createWebPlayer } from "./web/index.js"
 export type * from "./types.js"
@@ -59,6 +64,8 @@ export async function createPlayer(options?: CreatePlayerOptions): Promise<Playe
       return await tauriMod.createTauriPlayer({
         preferredOutputDevice: opts.preferredNativeOutputDevice,
         shouldEnableNativeMidi: shouldPreferNativeMidi,
+        isWebMidiEnabled: opts.isWebMidiEnabled,
+        webMidiPermissionMode: opts.webMidiPermissionMode,
         soundBankProvider: opts.soundBankProvider,
         soundFontLibrary: opts.soundFontLibrary,
         resolveAssetUrl: opts.resolveAssetUrl,

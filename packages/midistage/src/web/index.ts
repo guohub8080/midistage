@@ -1,6 +1,7 @@
 import { defaultTo } from "es-toolkit/compat"
 import { isNil, isNotNil } from "es-toolkit/predicate"
 
+import { decodePackedMidiOutBatch } from "../midi-event.js"
 import { toErrorMessage } from "../runtime.js"
 import { NullSoundBankProvider } from "../soundbank.js"
 import { createSoundFontLibrary } from "../soundfont-library.js"
@@ -14,7 +15,10 @@ import type {
   MidiBackendKind,
   MidiInputListener,
   MidiInputPortInfo,
+  MidiOutputListener,
   MidiOutputPortInfo,
+  MidiPermissionResult,
+  MidiPermissionState,
   PlaybackScore,
   PlayerClient,
   PlayheadListener,
@@ -25,6 +29,7 @@ import type {
   SoundBankProvider,
   SoundFontSlotTarget,
   SoundFontSource,
+  WebMidiPermissionMode,
   WebPlayerOptions,
 } from "../types.js"
 import { SilentClockBackend } from "./silent-clock.js"
@@ -61,6 +66,11 @@ export type {
   SoundFontLibraryOptions,
   SoundFontLibraryStats,
 } from "../soundfont-library.js"
+export {
+  decodeMidiMessage,
+  decodeMidiOutputMessage,
+  decodePackedMidiOutBatch,
+} from "../midi-event.js"
 export { computeSha256Hex, computeSha256HexSync } from "../sha256.js"
 export type * from "../types.js"
 
@@ -79,25 +89,35 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
   const audioAttempts: CapabilityAttempt[] = [...defaultTo(opts.priorAudioAttempts, [])]
   const midiAttempts: CapabilityAttempt[] = [...defaultTo(opts.priorMidiAttempts, [])]
 
-  // 1. Negotiate Web MIDI independently (safe on Safari/WKWebView where Web MIDI is unsupported).
+  // 1. Negotiate Web MIDI independently (safe on Safari/WKWebView; defaults to non-intrusive "lazy" mode
+  //    so opening a page never triggers an unsolicited browser permission popup).
   let midiManager: WebMidiManager | undefined = void 0
   let activeMidiBackend: MidiBackendKind = "none"
   const isWebMidiEnabled = defaultTo(opts.isWebMidiEnabled, true)
+  const permissionMode: WebMidiPermissionMode = !isWebMidiEnabled
+    ? "off"
+    : defaultTo(opts.webMidiPermissionMode, "lazy")
 
-  if (isWebMidiEnabled) {
-    const probe = await WebMidiManager.probe()
-    midiAttempts.push(probe.attempt)
-    if (isNotNil(probe.manager)) {
-      midiManager = probe.manager
-      activeMidiBackend = "web-midi"
-    }
-  } else {
+  if (permissionMode === "off") {
     midiAttempts.push({
       backend: "web-midi",
       isOk: false,
       reason: "disabled by caller options",
     })
+  } else {
+    const probe = await WebMidiManager.probe({
+      shouldPromptIfNeeded: permissionMode === "eager",
+    })
+    midiAttempts.push(probe.attempt)
+    if (isNotNil(probe.manager)) {
+      midiManager = probe.manager
+      activeMidiBackend = "web-midi"
+    }
   }
+
+  const midiInputListeners = new Set<MidiInputListener>()
+  const midiOutputListeners = new Set<MidiOutputListener>()
+  let isExternalMidiPortSelected = false
 
   // 2. Negotiate Web WASM AudioWorklet -> SilentClockBackend fallback.
   let wasmBackend: WebWasmBackend | undefined = void 0
@@ -108,8 +128,16 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     wasmBackend = await WebWasmBackend.create({
       ...opts,
       onMidiOutBatch: (buffer: ArrayBuffer) => {
-        if (isNotNil(midiManager)) {
+        if (isNotNil(midiManager) && midiManager.hasSelectedPort()) {
           midiManager.sendPackedBatch(buffer)
+        }
+        if (midiOutputListeners.size > 0) {
+          const decodedBatch = decodePackedMidiOutBatch({ buffer })
+          for (const msg of decodedBatch) {
+            for (const listener of midiOutputListeners) {
+              listener(msg)
+            }
+          }
         }
       },
     })
@@ -259,7 +287,68 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     return afterNamed
   }
 
-  const midiInputListeners = new Set<MidiInputListener>()
+  const syncEmitExternalMidi = async (): Promise<void> => {
+    if (isNil(wasmBackend)) {
+      return
+    }
+    const shouldEmit = isExternalMidiPortSelected ? true : midiOutputListeners.size > 0
+    await wasmBackend.setEmitExternalMidi(shouldEmit)
+  }
+
+  const getMidiPermissionState = async (): Promise<MidiPermissionState> => {
+    if (isNotNil(midiManager)) {
+      return "granted"
+    }
+    return WebMidiManager.queryPermissionState()
+  }
+
+  const requestMidiAccess = async (): Promise<MidiPermissionResult> => {
+    if (isNotNil(midiManager)) {
+      return {
+        state: "granted",
+        activeBackend: "web-midi",
+        isReady: true,
+      }
+    }
+    const probe = await WebMidiManager.probe({ shouldPromptIfNeeded: true })
+    capabilities.midi.attempts.push(probe.attempt)
+    if (isNotNil(probe.manager)) {
+      midiManager = probe.manager
+      capabilities.midi.activeBackend = "web-midi"
+      return {
+        state: probe.permissionState,
+        activeBackend: "web-midi",
+        isReady: true,
+      }
+    }
+    return {
+      state: probe.permissionState,
+      activeBackend: capabilities.midi.activeBackend,
+      isReady: false,
+      reason: probe.attempt.reason,
+    }
+  }
+
+  const subscribeMidiInput = (listener: MidiInputListener): (() => void) => {
+    midiInputListeners.add(listener)
+    return () => {
+      midiInputListeners.delete(listener)
+    }
+  }
+
+  const subscribeMidiOutput = (listener: MidiOutputListener): (() => void) => {
+    const hasExistingListeners = midiOutputListeners.size > 0
+    midiOutputListeners.add(listener)
+    if (!hasExistingListeners) {
+      void syncEmitExternalMidi().catch(() => void 0)
+    }
+    return () => {
+      midiOutputListeners.delete(listener)
+      if (midiOutputListeners.size === 0) {
+        void syncEmitExternalMidi().catch(() => void 0)
+      }
+    }
+  }
 
   return {
     getCapabilities: () => ({
@@ -330,6 +419,8 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     setTrackMute: (muteOpts) => activeEngine.setTrackMute(muteOpts),
     setTrackSolo: (soloOpts) => activeEngine.setTrackSolo(soloOpts),
     setMetronome: (metroOpts) => activeEngine.setMetronome(metroOpts),
+    getMidiPermissionState,
+    requestMidiAccess,
     listMidiPorts: async (): Promise<MidiOutputPortInfo[]> => {
       if (isNotNil(midiManager)) {
         return midiManager.listPorts()
@@ -338,10 +429,8 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     },
     selectMidiPort: async (portId?: string): Promise<void> => {
       if (isNotNil(midiManager)) {
-        const isSelected = midiManager.selectPort(portId)
-        if (isNotNil(wasmBackend)) {
-          await wasmBackend.setEmitExternalMidi(isSelected)
-        }
+        isExternalMidiPortSelected = midiManager.selectPort(portId)
+        await syncEmitExternalMidi()
       }
     },
     listMidiInputPorts: async (): Promise<MidiInputPortInfo[]> => {
@@ -371,12 +460,10 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
         },
       })
     },
-    subscribeMidiInput: (listener: MidiInputListener) => {
-      midiInputListeners.add(listener)
-      return () => {
-        midiInputListeners.delete(listener)
-      }
-    },
+    subscribeMidiInput,
+    onMidiIn: subscribeMidiInput,
+    subscribeMidiOutput,
+    onMidiOut: subscribeMidiOutput,
     sendLiveMidi: (message: LiveMidiMessage) => activeEngine.sendLiveMidi(message),
     setLiveSoundFont: (bindingOpts: LiveSoundFontBindingOptions) =>
       activeEngine.setLiveSoundFont(bindingOpts),
@@ -384,6 +471,8 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     subscribePlayhead: (listener: PlayheadListener) => activeEngine.subscribePlayhead(listener),
     dispose: async () => {
       midiInputListeners.clear()
+      midiOutputListeners.clear()
+      isExternalMidiPortSelected = false
       if (isNotNil(midiManager)) {
         midiManager.disconnectInput()
       }

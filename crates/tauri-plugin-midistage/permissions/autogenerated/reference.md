@@ -11,6 +11,7 @@ Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sam
 - `allow-select-midi-port`
 - `allow-list-midi-input-ports`
 - `allow-select-midi-input-port`
+- `allow-set-observe-midi-output`
 - `allow-send-live-midi`
 - `allow-set-live-soundfont`
 - `allow-load-midi`
@@ -1019,6 +1020,32 @@ Enables the set_metronome command without any pre-configured scope.
 <td>
 
 Denies the set_metronome command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-set-observe-midi-output`
+
+</td>
+<td>
+
+Enables the set_observe_midi_output command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-set-observe-midi-output`
+
+</td>
+<td>
+
+Denies the set_observe_midi_output command without any pre-configured scope.
 
 </td>
 </tr>
