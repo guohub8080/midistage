@@ -6,8 +6,10 @@ import { computeSha256Hex } from "./sha256.js"
 import { createDefaultSoundBankCache } from "./soundbank-cache.js"
 import type { SoundBankCache } from "./soundbank-cache.js"
 import type {
+  LayeredSoundAssetManifestInput,
   SoundAssetManifest,
   SoundAssetManifestEntry,
+  SoundAssetManifestLoadInput,
   SoundAssetOfflineEntryStatus,
   SoundAssetOfflineReport,
   SoundAssetPreloadItemResult,
@@ -92,10 +94,52 @@ function resolveManifestEntryUrl(args: {
   const resolvedDummy = new URL(trimmed, new URL(base, RELATIVE_URL_DUMMY_ORIGIN))
   const relPath = resolvedDummy.pathname.replace(/^\/+/, "")
   const withQuery = `${relPath}${resolvedDummy.search}${resolvedDummy.hash}`
+  if (base.startsWith("/")) {
+    return `/${withQuery}`
+  }
   if (base.startsWith("./")) {
     return `./${withQuery}`
   }
   return withQuery
+}
+
+function isLayeredManifestInput(
+  input: SoundAssetManifestLoadInput,
+): input is LayeredSoundAssetManifestInput {
+  if (isString(input) || input instanceof URL) {
+    return false
+  }
+  return (
+    has(input, "localManifestUrl") ||
+    has(input, "localManifest") ||
+    has(input, "fallbackManifestUrls")
+  )
+}
+
+function appendUniqueUrls(args: {
+  primary?: string
+  existing?: readonly (string | URL)[]
+  additions: readonly string[]
+}): string[] | undefined {
+  const seen = new Set<string>()
+  if (isString(args.primary) && args.primary.length > 0) {
+    seen.add(args.primary)
+  }
+  const out: string[] = []
+  for (const item of defaultTo(args.existing, [])) {
+    const str = item instanceof URL ? item.toString() : item
+    if (str.length > 0 && !seen.has(str)) {
+      seen.add(str)
+      out.push(str)
+    }
+  }
+  for (const item of args.additions) {
+    if (item.length > 0 && !seen.has(item)) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out.length > 0 ? out : void 0
 }
 
 function parseManifestObject(raw: unknown): SoundAssetManifest {
@@ -115,6 +159,8 @@ function parseManifestObject(raw: unknown): SoundAssetManifest {
 function entryToSource(args: {
   entry: SoundAssetManifestEntry
   baseUrl?: string
+  fallbackBaseUrls?: readonly string[]
+  isBundledLocal?: boolean
 }): SoundFontSource {
   const { entry } = args
   const id = entry.id.trim()
@@ -131,10 +177,22 @@ function entryToSource(args: {
     ? resolveManifestEntryUrl({ rawPath: rawLoc, baseUrl: args.baseUrl })
     : void 0
 
+  const derivedFallbacks: string[] = []
+  if (isNotNil(rawLoc) && isNotNil(args.fallbackBaseUrls)) {
+    for (const mirrorBase of args.fallbackBaseUrls) {
+      const candidate = resolveManifestEntryUrl({ rawPath: rawLoc, baseUrl: mirrorBase })
+      if (candidate.length > 0 && candidate !== resolvedUrl) {
+        derivedFallbacks.push(candidate)
+      }
+    }
+  }
+
   return {
     id,
     kind: entry.kind,
     url: resolvedUrl,
+    fallbackUrls: derivedFallbacks.length > 0 ? derivedFallbacks : void 0,
+    isBundledLocal: args.isBundledLocal,
     sha256: entry.sha256,
     sizeBytes: entry.sizeBytes,
     label: entry.label,
@@ -249,7 +307,14 @@ export class SoundFontLibrary {
    * without triggering any immediate downloads.
    */
   registerManifest(
-    input: SoundAssetManifest | { manifest: SoundAssetManifest; baseUrl?: string },
+    input:
+      | SoundAssetManifest
+      | {
+          manifest: SoundAssetManifest
+          baseUrl?: string
+          fallbackBaseUrls?: readonly string[]
+          isBundledLocal?: boolean
+        },
   ): SoundFontSource[] {
     const manifest = has(input, "manifest")
       ? parseManifestObject((input as { manifest: SoundAssetManifest }).manifest)
@@ -257,11 +322,22 @@ export class SoundFontLibrary {
     const overrideBase = has(input, "baseUrl")
       ? (input as { baseUrl?: string }).baseUrl
       : void 0
+    const fallbackBaseUrls = has(input, "fallbackBaseUrls")
+      ? (input as { fallbackBaseUrls?: readonly string[] }).fallbackBaseUrls
+      : void 0
+    const isBundledLocal = has(input, "isBundledLocal")
+      ? (input as { isBundledLocal?: boolean }).isBundledLocal
+      : void 0
     const effectiveBase = defaultTo(manifest.baseUrl, overrideBase)
 
     const registered: SoundFontSource[] = []
     for (const entry of manifest.entries) {
-      const source = entryToSource({ entry, baseUrl: effectiveBase })
+      const source = entryToSource({
+        entry,
+        baseUrl: effectiveBase,
+        fallbackBaseUrls,
+        isBundledLocal,
+      })
       this.register(source)
       registered.push(source)
     }
@@ -269,14 +345,30 @@ export class SoundFontLibrary {
   }
 
   /**
-   * Fetches (if URL/path) and registers a `SoundAssetManifest` JSON document.
+   * Fetches (if URL/path) and registers a `SoundAssetManifest` JSON document, or layers a
+   * locally bundled offline manifest with ordered fallback CDN mirrors.
    * Relative manifest paths automatically flow through `resolveAssetUrl` (e.g. `resolveExPubBookAssetUrl`).
    */
-  async loadManifest(input: string | URL | SoundAssetManifest): Promise<SoundFontSource[]> {
+  async loadManifest(input: SoundAssetManifestLoadInput): Promise<SoundFontSource[]> {
+    if (isLayeredManifestInput(input)) {
+      return this.#loadLayeredManifests(input)
+    }
     if (!isString(input) && !(input instanceof URL)) {
       return this.registerManifest(input)
     }
 
+    const fetched = await this.#fetchSingleManifest(input)
+    return this.registerManifest({
+      manifest: fetched.manifest,
+      baseUrl: fetched.defaultBaseUrl,
+    })
+  }
+
+  async #fetchSingleManifest(input: string | URL): Promise<{
+    manifest: SoundAssetManifest
+    defaultBaseUrl: string
+    effectiveUrl: string
+  }> {
     const rawUrl = input instanceof URL ? input.toString() : input
     const effectiveUrl = this.#resolveEffectiveUrl(rawUrl)
     const fetchImpl = defaultTo(this.#fetcher, globalThis.fetch)
@@ -293,7 +385,146 @@ export class SoundFontLibrary {
     const defaultBaseUrl = isFunction(this.#resolveAssetUrl) && !isAbsoluteUrl(rawUrl)
       ? rawUrl
       : effectiveUrl
-    return this.registerManifest({ manifest: parsed, baseUrl: defaultBaseUrl })
+    return { manifest: parsed, defaultBaseUrl, effectiveUrl }
+  }
+
+  async #loadLayeredManifests(
+    input: LayeredSoundAssetManifestInput,
+  ): Promise<SoundFontSource[]> {
+    const reportAttempt = (attempt: {
+      url: string
+      isLocal: boolean
+      isOk: boolean
+      reason?: string
+    }): void => {
+      if (isFunction(input.onManifestAttempt)) {
+        input.onManifestAttempt(attempt)
+      }
+    }
+
+    const localIds = new Set<string>()
+    const mergedById = new Map<string, SoundFontSource>()
+    let hasLocalLoaded = false
+    let hasFallbackLoaded = false
+    const errors: string[] = []
+
+    // 1. Local-first: register statically bundled offline manifest (0 ms offline hit).
+    if (isNotNil(input.localManifest)) {
+      const sources = this.registerManifest({
+        manifest: input.localManifest,
+        baseUrl: input.localBaseUrl,
+        isBundledLocal: true,
+      })
+      for (const src of sources) {
+        localIds.add(src.id)
+        mergedById.set(src.id, src)
+      }
+      hasLocalLoaded = true
+      reportAttempt({
+        url: defaultTo(input.localBaseUrl, "inline-local-manifest"),
+        isLocal: true,
+        isOk: true,
+      })
+    } else if (isNotNil(input.localManifestUrl)) {
+      const localUrlStr = input.localManifestUrl instanceof URL
+        ? input.localManifestUrl.toString()
+        : input.localManifestUrl
+      try {
+        const fetchedLocal = await this.#fetchSingleManifest(input.localManifestUrl)
+        const sources = this.registerManifest({
+          manifest: fetchedLocal.manifest,
+          baseUrl: defaultTo(input.localBaseUrl, fetchedLocal.defaultBaseUrl),
+          isBundledLocal: true,
+        })
+        for (const src of sources) {
+          localIds.add(src.id)
+          mergedById.set(src.id, src)
+        }
+        hasLocalLoaded = true
+        reportAttempt({ url: fetchedLocal.effectiveUrl, isLocal: true, isOk: true })
+      } catch (error: unknown) {
+        const reason = toErrorMessage(error)
+        errors.push(`local (${localUrlStr}): ${reason}`)
+        reportAttempt({ url: localUrlStr, isLocal: true, isOk: false, reason })
+      }
+    }
+
+    // 2. Fallback CDN mirrors: pick first healthy mirror, merge unbundled entries, and attach
+    //    CDN fallback URLs onto already-registered local entries so local corruption also recovers.
+    const fallbackUrls = defaultTo(input.fallbackManifestUrls, [])
+    for (let idx = 0; idx < fallbackUrls.length; idx += 1) {
+      const mirrorInput = fallbackUrls[idx]
+      if (isNil(mirrorInput)) {
+        continue
+      }
+      const mirrorStr = mirrorInput instanceof URL ? mirrorInput.toString() : mirrorInput
+      try {
+        const fetchedMirror = await this.#fetchSingleManifest(mirrorInput)
+        const remainingMirrorBases = fallbackUrls
+          .slice(idx + 1)
+          .map((item) => (item instanceof URL ? item.toString() : item))
+        const effectiveBase = defaultTo(fetchedMirror.manifest.baseUrl, fetchedMirror.defaultBaseUrl)
+
+        for (const entry of fetchedMirror.manifest.entries) {
+          const remoteSource = entryToSource({
+            entry,
+            baseUrl: effectiveBase,
+            fallbackBaseUrls: remainingMirrorBases,
+          })
+          if (localIds.has(remoteSource.id)) {
+            const existingLocal = this.#sources.get(remoteSource.id)
+            if (isNotNil(existingLocal)) {
+              const primaryStr = isNotNil(existingLocal.url)
+                ? existingLocal.url instanceof URL
+                  ? existingLocal.url.toString()
+                  : existingLocal.url
+                : void 0
+              const additions: string[] = []
+              if (isNotNil(remoteSource.url)) {
+                additions.push(
+                  remoteSource.url instanceof URL
+                    ? remoteSource.url.toString()
+                    : remoteSource.url,
+                )
+              }
+              if (isNotNil(remoteSource.fallbackUrls)) {
+                for (const fb of remoteSource.fallbackUrls) {
+                  additions.push(fb instanceof URL ? fb.toString() : fb)
+                }
+              }
+              const mergedLocal: SoundFontSource = {
+                ...existingLocal,
+                fallbackUrls: appendUniqueUrls({
+                  primary: primaryStr,
+                  existing: existingLocal.fallbackUrls,
+                  additions,
+                }),
+              }
+              this.register(mergedLocal)
+              mergedById.set(mergedLocal.id, mergedLocal)
+            }
+          } else {
+            this.register(remoteSource)
+            mergedById.set(remoteSource.id, remoteSource)
+          }
+        }
+        hasFallbackLoaded = true
+        reportAttempt({ url: fetchedMirror.effectiveUrl, isLocal: false, isOk: true })
+        break
+      } catch (error: unknown) {
+        const reason = toErrorMessage(error)
+        errors.push(`fallback (${mirrorStr}): ${reason}`)
+        reportAttempt({ url: mirrorStr, isLocal: false, isOk: false, reason })
+      }
+    }
+
+    if (!hasLocalLoaded && !hasFallbackLoaded) {
+      throw new Error(
+        `failed to load any SoundAssetManifest (local or fallback): ${errors.join("; ")}`,
+      )
+    }
+
+    return Array.from(mergedById.values())
   }
 
   get(id: string): SoundFontSource | undefined {
@@ -633,11 +864,14 @@ export class SoundFontLibrary {
       const kind = defaultTo(source.kind, "sf2")
       const isRequired = defaultTo(source.isRequired, true)
       const hasFilePath = isString(source.filePath) && source.filePath.trim().length > 0
+      const isBundledLocal = source.isBundledLocal === true
       const isInlineLocal = isNotNil(source.bytes)
         ? true
         : isNotNil(source.pcm)
           ? true
           : hasFilePath
+            ? true
+            : isBundledLocal
 
       let isCached = isInlineLocal
       let knownSizeBytes = isNotNil(source.bytes)
@@ -677,6 +911,7 @@ export class SoundFontLibrary {
         kind,
         label: source.label,
         isCached,
+        isBundledLocal,
         isRequired,
         knownSizeBytes,
         sha256: source.sha256,
@@ -784,7 +1019,10 @@ export class SoundFontLibrary {
       throw new Error(`SoundFont "${source.id}" load aborted`)
     }
 
-    let bytes: Uint8Array
+    const candidateUrls = this.#collectCandidateUrls(source)
+    let bytes: Uint8Array | undefined = void 0
+    let verifiedHash: string | undefined = void 0
+
     if (isFunction(source.load)) {
       const loaded = await source.load()
       bytes = loaded instanceof Uint8Array ? loaded.slice() : new Uint8Array(loaded)
@@ -792,38 +1030,62 @@ export class SoundFontLibrary {
       if (isFunction(onChunk)) {
         onChunk({ loadedBytes: bytes.byteLength, totalBytes: bytes.byteLength })
       }
-    } else if (isNotNil(resolvedUrl)) {
+      verifiedHash = await verifySha256IfNeeded({
+        id: source.id,
+        bytes,
+        expectedSha256: source.sha256,
+        shouldVerify: shouldVerifySha256,
+      })
+    } else if (candidateUrls.length > 0) {
       const fetchImpl = defaultTo(this.#fetcher, globalThis.fetch)
       if (!isFunction(fetchImpl)) {
         throw new Error(`fetch is unavailable to load SoundFont "${source.id}"`)
       }
-      const response = isNotNil(signal)
-        ? await fetchImpl(resolvedUrl, { signal })
-        : await fetchImpl(resolvedUrl)
-      if (!response.ok) {
-        throw new Error(
-          `failed to fetch SoundFont "${source.id}" (${response.status}): ${resolvedUrl}`,
-        )
+      const isSignalAborted = (): boolean => signal?.aborted === true
+      const attemptErrors: string[] = []
+      for (const candidateUrl of candidateUrls) {
+        if (isSignalAborted()) {
+          throw new Error(`SoundFont "${source.id}" load aborted`)
+        }
+        try {
+          const response = isNotNil(signal)
+            ? await fetchImpl(candidateUrl, { signal })
+            : await fetchImpl(candidateUrl)
+          if (!response.ok) {
+            throw new Error(
+              `failed to fetch SoundFont "${source.id}" (${response.status}): ${candidateUrl}`,
+            )
+          }
+          const fetchedBytes = await readResponseBytes({
+            response,
+            fallbackTotalBytes: defaultTo(source.sizeBytes, 0),
+            signal,
+            onChunk,
+          })
+          verifiedHash = await verifySha256IfNeeded({
+            id: source.id,
+            bytes: fetchedBytes,
+            expectedSha256: source.sha256,
+            shouldVerify: shouldVerifySha256,
+          })
+          bytes = fetchedBytes
+          this.#networkFetches += 1
+          break
+        } catch (error: unknown) {
+          if (isSignalAborted()) {
+            throw error
+          }
+          attemptErrors.push(toErrorMessage(error))
+        }
       }
-      bytes = await readResponseBytes({
-        response,
-        fallbackTotalBytes: defaultTo(source.sizeBytes, 0),
-        signal,
-        onChunk,
-      })
-      this.#networkFetches += 1
+      if (isNil(bytes)) {
+        throw new Error(attemptErrors.join("; "))
+      }
     } else {
       throw new Error(
         `SoundFontSource "${source.id}" must provide bytes, url, filePath, load(), or pcm`,
       )
     }
-
-    const verifiedHash = await verifySha256IfNeeded({
-      id: source.id,
-      bytes,
-      expectedSha256: source.sha256,
-      shouldVerify: shouldVerifySha256,
-    })
 
     if (isNotNil(this.#cache) && isNotNil(cacheKey)) {
       await this.#cache.set({ key: cacheKey, bytes }).catch(() => void 0)
@@ -834,6 +1096,28 @@ export class SoundFontLibrary {
       isFromCache: false,
       sha256: verifiedHash,
     }
+  }
+
+  #collectCandidateUrls(source: SoundFontSource): string[] {
+    const out: string[] = []
+    const seen = new Set<string>()
+    const pushUrl = (raw: string | URL | undefined): void => {
+      if (isNil(raw)) {
+        return
+      }
+      const resolved = this.#resolveEffectiveUrl(raw)
+      if (resolved.length > 0 && !seen.has(resolved)) {
+        seen.add(resolved)
+        out.push(resolved)
+      }
+    }
+    pushUrl(source.url)
+    if (isNotNil(source.fallbackUrls)) {
+      for (const fb of source.fallbackUrls) {
+        pushUrl(fb)
+      }
+    }
+    return out
   }
 }
 

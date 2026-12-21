@@ -687,6 +687,178 @@ describe("midistage runtime and capability fallback", () => {
     await iframePlayer.dispose()
   })
 
+  it("supports local-first -> CDN-fallback layered manifests and SplitManifestSoundBankProvider offline mode", async () => {
+    const pianoLocalBytes = new Uint8Array([1, 2, 3, 4])
+    const pianoSha = await computeSha256Hex(pianoLocalBytes)
+    const clarinetCdnBytes = new Uint8Array([5, 6, 7, 8, 9])
+    const clarinetSha = await computeSha256Hex(clarinetCdnBytes)
+    const drumLocalBytes = new Uint8Array([10, 11, 12])
+    const drumSha = await computeSha256Hex(drumLocalBytes)
+
+    const fetchedUrls: string[] = []
+    const mockFetch = (async (input: string | URL) => {
+      const url = input instanceof URL ? input.toString() : input
+      fetchedUrls.push(url)
+
+      if (url === "/soundfonts/soundfonts.json") {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            entries: [
+              {
+                id: "expub/piano-upright-kw/0-0-upright-piano-kw",
+                kind: "sf2",
+                file: "banks/piano-upright-kw/piano.sf3",
+                sizeBytes: pianoLocalBytes.byteLength,
+                sha256: pianoSha,
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === "https://cdn-down.example/soundfonts.json") {
+        return new Response("down", { status: 503 })
+      }
+      if (url === "https://cdn-ok.example/soundfonts.json") {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            entries: [
+              {
+                id: "expub/piano-upright-kw/0-0-upright-piano-kw",
+                kind: "sf2",
+                file: "banks/piano-upright-kw/piano.sf3",
+                sizeBytes: pianoLocalBytes.byteLength,
+                sha256: pianoSha,
+              },
+              {
+                id: "expub/clarinet/0-0-clarinet",
+                kind: "sf2",
+                file: "banks/clarinet/clarinet.sf3",
+                sizeBytes: clarinetCdnBytes.byteLength,
+                sha256: clarinetSha,
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === "/soundfonts/banks/piano-upright-kw/piano.sf3") {
+        return new Response(pianoLocalBytes, { status: 200 })
+      }
+      if (url === "https://cdn-ok.example/banks/clarinet/clarinet.sf3") {
+        // Simulate mirror #1 slice hiccup so mirror #2 fallback takes over automatically!
+        return new Response("edge error", { status: 502 })
+      }
+      if (url === "https://cdn-backup.example/banks/clarinet/clarinet.sf3") {
+        return new Response(clarinetCdnBytes, { status: 200 })
+      }
+      if (url === "/soundfonts/banks/gm-generaluser/manifest.json") {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            entries: [
+              {
+                bank: 128,
+                program: 0,
+                file: "drum.sf3",
+                sha256: drumSha,
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === "/soundfonts/banks/gm-generaluser/drum.sf3") {
+        return new Response(drumLocalBytes, { status: 200 })
+      }
+      return new Response("not found", { status: 404 })
+    }) as unknown as typeof fetch
+
+    const attempts: Array<{ url: string; isLocal: boolean; isOk: boolean }> = []
+    const lib = createSoundFontLibrary({
+      fetcher: mockFetch,
+      cache: new MemorySoundBankCache(),
+      shouldVerifySha256: true,
+    })
+
+    const sources = await lib.loadManifest({
+      localManifestUrl: "/soundfonts/soundfonts.json",
+      fallbackManifestUrls: [
+        "https://cdn-down.example/soundfonts.json",
+        "https://cdn-ok.example/soundfonts.json",
+        "https://cdn-backup.example/soundfonts.json",
+      ],
+      onManifestAttempt: (a) => {
+        attempts.push({ url: a.url, isLocal: a.isLocal, isOk: a.isOk })
+      },
+    })
+
+    expect(sources.length).toBe(2)
+    expect(attempts).toEqual([
+      { url: "/soundfonts/soundfonts.json", isLocal: true, isOk: true },
+      { url: "https://cdn-down.example/soundfonts.json", isLocal: false, isOk: false },
+      { url: "https://cdn-ok.example/soundfonts.json", isLocal: false, isOk: true },
+    ])
+
+    // 1. Locally bundled piano keeps primary root-relative URL and gains CDN fallbacks
+    const pianoSrc = lib.get("expub/piano-upright-kw/0-0-upright-piano-kw")
+    expect(pianoSrc?.url).toBe("/soundfonts/banks/piano-upright-kw/piano.sf3")
+    expect(pianoSrc?.isBundledLocal).toBe(true)
+    expect(pianoSrc?.fallbackUrls).toEqual([
+      "https://cdn-ok.example/banks/piano-upright-kw/piano.sf3",
+      "https://cdn-backup.example/banks/piano-upright-kw/piano.sf3",
+    ])
+
+    // 2. Offline status marks bundled local entry ready immediately, unbundled CDN entry missing
+    const offlineBefore = await lib.inspectOfflineStatus()
+    expect(offlineBefore.cachedCount).toBe(1)
+    expect(offlineBefore.missingCount).toBe(1)
+    expect(offlineBefore.entries.find((e) => e.id.includes("piano"))?.isBundledLocal).toBe(true)
+    expect(offlineBefore.entries.find((e) => e.id.includes("clarinet"))?.isBundledLocal).toBe(false)
+
+    // 3. Piano resolves from local URL; unbundled clarinet falls over from mirror #1 (502) -> mirror #2 (200)
+    const resolvedPiano = await lib.resolveBytes(pianoSrc!)
+    expect(Array.from(resolvedPiano)).toEqual([1, 2, 3, 4])
+
+    const clarinetSrc = lib.get("expub/clarinet/0-0-clarinet")
+    const resolvedClarinet = await lib.resolveBytes(clarinetSrc!)
+    expect(Array.from(resolvedClarinet)).toEqual([5, 6, 7, 8, 9])
+    expect(fetchedUrls).toContain("/soundfonts/banks/piano-upright-kw/piano.sf3")
+    expect(fetchedUrls).toContain("https://cdn-backup.example/banks/clarinet/clarinet.sf3")
+
+    // 4. Fully offline mode: local manifest succeeds while all CDN mirrors fail -> does NOT throw!
+    const offlineOnlyLib = createSoundFontLibrary({
+      fetcher: mockFetch,
+      cache: new MemorySoundBankCache(),
+    })
+    const offlineSources = await offlineOnlyLib.loadManifest({
+      localManifestUrl: "/soundfonts/soundfonts.json",
+      fallbackManifestUrls: ["https://cdn-down.example/soundfonts.json"],
+    })
+    expect(offlineSources.length).toBe(1)
+    expect(offlineSources[0]?.isBundledLocal).toBe(true)
+
+    // 5. SplitManifestSoundBankProvider local-first works offline even when fallback CDN is down
+    const mounted: Array<{ bank: number; program: number; bytes: Uint8Array }> = []
+    const splitProvider = new SplitManifestSoundBankProvider({
+      localManifestUrl: "/soundfonts/banks/gm-generaluser/manifest.json",
+      fallbackManifestUrls: ["https://cdn-down.example/banks/gm-generaluser/manifest.json"],
+      fetcher: mockFetch,
+      cache: new MemorySoundBankCache(),
+    })
+    await splitProvider.hydrate({
+      requiredPrograms: [{ bank: 128, program: 0, minNote: 36, maxNote: 60 }],
+      loadFullSoundFont: async () => void 0,
+      loadSoundFontSlot: async (slot) => {
+        mounted.push(slot)
+      },
+    })
+    expect(mounted.length).toBe(1)
+    expect(Array.from(mounted[0]!.bytes)).toEqual([10, 11, 12])
+  })
+
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {
     const testDir = path.dirname(fileURLToPath(import.meta.url))
     const webDir = path.resolve(testDir, "..", "src", "web")

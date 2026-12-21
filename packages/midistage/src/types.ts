@@ -100,6 +100,16 @@ export interface SoundFontSource {
   kind?: "sf2" | "sample"
   /** Remote CDN URL, relative book path (via `resolveAssetUrl`), or decrypted `blob:` URL. */
   url?: string | URL
+  /**
+   * Ordered fallback URLs tried automatically if the primary `url` fails (HTTP error, network error,
+   * or SHA-256 mismatch). Used by local-first -> CDN-fallback layered manifests.
+   */
+  fallbackUrls?: readonly (string | URL)[]
+  /**
+   * True when this source originates from a locally bundled offline asset directory
+   * (e.g. materialized via `expub-soundfont/scripts/bundle-offline.mjs`).
+   */
+  isBundledLocal?: boolean
   /** Raw `.sf2` / `.wav` / audio bytes (e.g. bundled asset or user drag-and-drop). */
   bytes?: Uint8Array
   /** Optional local filesystem path for Tauri native zero-JS-copy loading. */
@@ -163,6 +173,37 @@ export interface SoundAssetManifest {
   baseUrl?: string
   entries: SoundAssetManifestEntry[]
 }
+
+export interface SoundAssetManifestAttempt {
+  url: string
+  isLocal: boolean
+  isOk: boolean
+  reason?: string
+}
+
+/**
+ * Local-first -> CDN-fallback layered manifest loader input.
+ * Loads locally bundled static assets first (0 ms offline), then merges unbundled entries
+ * and attaches fallback CDN URLs from the first reachable fallback mirror.
+ */
+export interface LayeredSoundAssetManifestInput {
+  /** Locally bundled manifest URL (e.g. `"/soundfonts/soundfonts.json"`). Missing file degrades gracefully to fallback mirrors. */
+  localManifestUrl?: string | URL
+  /** Optional in-memory locally bundled manifest object. */
+  localManifest?: SoundAssetManifest
+  /** Optional base URL prefix for `localManifest` entries (e.g. `"/soundfonts/"`). */
+  localBaseUrl?: string
+  /** Ordered fallback CDN manifest URLs (e.g. R2 -> Cloudflare Pages -> jsDelivr). */
+  fallbackManifestUrls?: readonly (string | URL)[]
+  /** Optional diagnostic callback reporting each local / fallback manifest load attempt. */
+  onManifestAttempt?: (attempt: SoundAssetManifestAttempt) => void
+}
+
+export type SoundAssetManifestLoadInput =
+  | string
+  | URL
+  | SoundAssetManifest
+  | LayeredSoundAssetManifestInput
 
 export type SoundAssetPreloadItemStatus =
   | "cached"
@@ -231,6 +272,7 @@ export interface SoundAssetOfflineEntryStatus {
   kind: "sf2" | "sample"
   label?: string
   isCached: boolean
+  isBundledLocal?: boolean
   isRequired: boolean
   knownSizeBytes: number
   sha256?: string
@@ -412,7 +454,7 @@ export interface PlayerClient {
     input: SoundAssetManifest | { manifest: SoundAssetManifest; baseUrl?: string },
   ) => SoundFontSource[]
   loadSoundFontManifest: (
-    input: string | URL | SoundAssetManifest,
+    input: SoundAssetManifestLoadInput,
   ) => Promise<SoundFontSource[]>
   preloadSoundFonts: (options?: PlayerPreloadSoundFontsOptions) => Promise<SoundAssetPreloadReport>
   inspectSoundFontsOffline: (ids?: readonly string[]) => Promise<SoundAssetOfflineReport>
