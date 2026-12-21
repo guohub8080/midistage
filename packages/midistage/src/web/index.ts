@@ -1,5 +1,5 @@
 import { defaultTo } from "es-toolkit/compat"
-import { isNil, isNotNil } from "es-toolkit/predicate"
+import { isNil, isNotNil, isString } from "es-toolkit/predicate"
 
 import { decodePackedMidiOutBatch } from "../midi-event.js"
 import { toErrorMessage } from "../runtime.js"
@@ -26,9 +26,13 @@ import type {
   RegisteredSoundFontInfo,
   SampleZoneLoadOptions,
   SelectMidiInputOptions,
+  SelectMidiOutputOptions,
   SoundBankProvider,
   SoundFontSlotTarget,
   SoundFontSource,
+  VirtualMidiInputOptions,
+  VirtualMidiOutputOptions,
+  VirtualMidiPortInfo,
   WebMidiPermissionMode,
   WebPlayerOptions,
 } from "../types.js"
@@ -167,6 +171,7 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     },
     midi: {
       activeBackend: activeMidiBackend,
+      canCreateVirtualPorts: false,
       attempts: midiAttempts,
     },
   }
@@ -358,6 +363,7 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
       },
       midi: {
         activeBackend: capabilities.midi.activeBackend,
+        canCreateVirtualPorts: false,
         attempts: [...capabilities.midi.attempts],
       },
     }),
@@ -427,11 +433,19 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
       }
       return []
     },
-    selectMidiPort: async (portId?: string): Promise<void> => {
+    selectMidiPort: async (target?: string | SelectMidiOutputOptions): Promise<void> => {
       if (isNotNil(midiManager)) {
+        const portId = isString(target) ? target : target?.portId
         isExternalMidiPortSelected = midiManager.selectPort(portId)
         await syncEmitExternalMidi()
       }
+    },
+    createVirtualMidiOutput: async (
+      _options?: VirtualMidiOutputOptions,
+    ): Promise<VirtualMidiPortInfo> => {
+      throw new Error(
+        "virtual_midi_unsupported_in_web_midi: browser Web MIDI API cannot create OS virtual MIDI ports; run inside Tauri 2 on macOS/Linux/iOS or select an existing virtual MIDI port with selectMidiPort()",
+      )
     },
     listMidiInputPorts: async (): Promise<MidiInputPortInfo[]> => {
       if (isNotNil(midiManager)) {
@@ -446,6 +460,7 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
       const shouldRouteToAudio = defaultTo(inputOpts?.shouldRouteToAudio, true)
       midiManager.selectInputPort({
         portId: inputOpts?.portId,
+        displayName: inputOpts?.displayName,
         onMessage: (message) => {
           if (shouldRouteToAudio) {
             void activeEngine.sendLiveMidi({
@@ -459,6 +474,13 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
           }
         },
       })
+    },
+    createVirtualMidiInput: async (
+      _options?: VirtualMidiInputOptions,
+    ): Promise<VirtualMidiPortInfo> => {
+      throw new Error(
+        "virtual_midi_unsupported_in_web_midi: browser Web MIDI API cannot create OS virtual MIDI ports; run inside Tauri 2 on macOS/Linux/iOS or select an existing virtual MIDI port with selectMidiInputPort({ portId, displayName })",
+      )
     },
     subscribeMidiInput,
     onMidiIn: subscribeMidiInput,

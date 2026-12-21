@@ -495,8 +495,42 @@ fn list_midi_ports(state: State<'_, PluginState>) -> Result<Vec<NativeMidiPortIn
 fn select_midi_port(
     state: State<'_, PluginState>,
     port_index: Option<usize>,
+    display_name: Option<String>,
+    client_name: Option<String>,
 ) -> Result<Option<String>, NativeError> {
-    state.with_stage(|stage| stage.select_midi_port(port_index))
+    state.with_stage(|stage| stage.select_midi_port_named(port_index, display_name, client_name))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VirtualMidiPortResponse {
+    name: String,
+    client_name: String,
+    direction: &'static str,
+    is_virtual: bool,
+}
+
+#[tauri::command]
+fn create_virtual_midi_output(
+    state: State<'_, PluginState>,
+    name: Option<String>,
+    client_name: Option<String>,
+) -> Result<VirtualMidiPortResponse, NativeError> {
+    let created_name = state.with_stage(|stage| {
+        stage.create_virtual_midi_output(name.as_deref(), client_name.as_deref())
+    })?;
+    let resolved_client = client_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| created_name.clone());
+    Ok(VirtualMidiPortResponse {
+        name: created_name,
+        client_name: resolved_client,
+        direction: "output",
+        is_virtual: true,
+    })
 }
 
 #[tauri::command]
@@ -1006,6 +1040,8 @@ fn select_midi_input_port<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, PluginState>,
     port_index: Option<usize>,
+    display_name: Option<String>,
+    client_name: Option<String>,
     should_route_to_audio: Option<bool>,
 ) -> Result<Option<String>, NativeError> {
     let route_audio = should_route_to_audio.unwrap_or(true);
@@ -1023,7 +1059,54 @@ fn select_midi_input_port<R: Runtime>(
     } else {
         None
     };
-    state.with_stage(|stage| stage.select_midi_input_port(port_index, route_audio, ui_tx))
+    state.with_stage(|stage| {
+        stage.select_midi_input_port_named(
+            port_index,
+            display_name.as_deref(),
+            client_name.as_deref(),
+            route_audio,
+            ui_tx,
+        )
+    })
+}
+
+#[tauri::command]
+fn create_virtual_midi_input<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, PluginState>,
+    name: Option<String>,
+    client_name: Option<String>,
+    should_route_to_audio: Option<bool>,
+) -> Result<VirtualMidiPortResponse, NativeError> {
+    let route_audio = should_route_to_audio.unwrap_or(true);
+    let ui_tx = if crate::native_midi::CAN_CREATE_VIRTUAL_MIDI_PORTS {
+        let (tx, rx) = crossbeam_channel::bounded::<NativeMidiInputMessage>(256);
+        let app_clone = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("midistage-midi-in-ui".to_owned())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let _ = app_clone.emit("midistage://midi-input", msg);
+                }
+            });
+        Some(tx)
+    } else {
+        None
+    };
+    let (resolved_port, resolved_client) = state.with_stage(|stage| {
+        stage.create_virtual_midi_input(
+            name.as_deref(),
+            client_name.as_deref(),
+            route_audio,
+            ui_tx,
+        )
+    })?;
+    Ok(VirtualMidiPortResponse {
+        name: resolved_port,
+        client_name: resolved_client,
+        direction: "input",
+        is_virtual: true,
+    })
 }
 
 #[tauri::command]
@@ -1081,8 +1164,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             init_midi,
             list_midi_ports,
             select_midi_port,
+            create_virtual_midi_output,
             list_midi_input_ports,
             select_midi_input_port,
+            create_virtual_midi_input,
             set_observe_midi_output,
             send_live_midi,
             set_live_soundfont,

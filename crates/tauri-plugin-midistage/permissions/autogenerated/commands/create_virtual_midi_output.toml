@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-create-virtual-midi-output"
+description = "Enables the create_virtual_midi_output command without any pre-configured scope."
+commands.allow = ["create_virtual_midi_output"]
+
+[[permission]]
+identifier = "deny-create-virtual-midi-output"
+description = "Denies the create_virtual_midi_output command without any pre-configured scope."
+commands.deny = ["create_virtual_midi_output"]

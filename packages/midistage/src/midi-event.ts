@@ -13,6 +13,7 @@ export function decodeMidiMessage(args: {
   data1: number
   data2: number
   timestampMs?: number
+  portName?: string
 }): MidiInputMessage {
   const status = args.status & 0xff
   const cmd = status & 0xf0
@@ -20,6 +21,7 @@ export function decodeMidiMessage(args: {
   const data1 = args.data1 & 0x7f
   const data2 = args.data2 & 0x7f
   const timestampMs = defaultTo(args.timestampMs, Date.now())
+  const portField = isNil(args.portName) ? {} : { portName: args.portName }
 
   if (cmd === 0x80) {
     return {
@@ -31,6 +33,7 @@ export function decodeMidiMessage(args: {
       channel,
       note: data1,
       velocity: data2,
+      ...portField,
     }
   }
   if (cmd === 0x90) {
@@ -44,6 +47,7 @@ export function decodeMidiMessage(args: {
       channel,
       note: data1,
       velocity: data2,
+      ...portField,
     }
   }
   if (cmd === 0xa0) {
@@ -57,6 +61,7 @@ export function decodeMidiMessage(args: {
       note: data1,
       velocity: data2,
       value: data2,
+      ...portField,
     }
   }
   if (cmd === 0xb0) {
@@ -69,6 +74,7 @@ export function decodeMidiMessage(args: {
       channel,
       controller: data1,
       value: data2,
+      ...portField,
     }
   }
   if (cmd === 0xc0) {
@@ -80,6 +86,7 @@ export function decodeMidiMessage(args: {
       kind: "program",
       channel,
       value: data1,
+      ...portField,
     }
   }
   if (cmd === 0xd0) {
@@ -91,6 +98,7 @@ export function decodeMidiMessage(args: {
       kind: "channel_aftertouch",
       channel,
       value: data1,
+      ...portField,
     }
   }
   if (cmd === 0xe0) {
@@ -102,6 +110,7 @@ export function decodeMidiMessage(args: {
       kind: "pitchbend",
       channel,
       value: data1 | (data2 << 7),
+      ...portField,
     }
   }
 
@@ -112,6 +121,7 @@ export function decodeMidiMessage(args: {
     timestampMs,
     kind: "other",
     channel,
+    ...portField,
   }
 }
 

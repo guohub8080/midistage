@@ -1,5 +1,5 @@
 import { defaultTo, has } from "es-toolkit/compat"
-import { isFunction, isNil, isNotNil } from "es-toolkit/predicate"
+import { isFunction, isNil, isNotNil, isString } from "es-toolkit/predicate"
 
 import { decodeMidiMessage, decodeMidiOutputMessage } from "../midi-event.js"
 import { isTauriRuntime, toErrorMessage } from "../runtime.js"
@@ -30,6 +30,7 @@ import type {
   ResolvedNativeManifestResult,
   SampleZoneLoadOptions,
   SelectMidiInputOptions,
+  SelectMidiOutputOptions,
   SlotBudgetOptions,
   SlotMemoryStats,
   SoundBankProvider,
@@ -40,6 +41,9 @@ import type {
   TauriLocalManifestOptions,
   TrackMuteOptions,
   TrackSoloOptions,
+  VirtualMidiInputOptions,
+  VirtualMidiOutputOptions,
+  VirtualMidiPortInfo,
   WebMidiPermissionMode,
 } from "../types.js"
 import { WebMidiManager } from "../web/web-midi.js"
@@ -113,6 +117,7 @@ interface NativeMidiStatus {
   isReady: boolean
   activePortName?: string
   ports: MidiOutputPortInfo[]
+  canCreateVirtualPorts?: boolean
   attempts: CapabilityAttempt[]
 }
 
@@ -202,8 +207,10 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
 
   const midiAttempts: CapabilityAttempt[] = []
   let activeMidiBackend: MidiBackendKind = "none"
+  let canCreateVirtualPorts = false
   let fallbackWebMidi: WebMidiManager | undefined = void 0
   let isFallbackWebMidiPortSelected = false
+  let activeInputDisplayName: string | undefined = void 0
   const shouldEnableMidi = defaultTo(opts.shouldEnableNativeMidi, true)
   const isWebMidiEnabled = defaultTo(opts.isWebMidiEnabled, true)
   const webMidiPermissionMode: WebMidiPermissionMode = !isWebMidiEnabled
@@ -216,6 +223,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       midiAttempts.push(...midiStatus.attempts)
       if (midiStatus.isReady) {
         activeMidiBackend = "tauri-native"
+        canCreateVirtualPorts = defaultTo(midiStatus.canCreateVirtualPorts, false)
       }
     } catch (error: unknown) {
       midiAttempts.push({
@@ -246,6 +254,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     },
     midi: {
       activeBackend: activeMidiBackend,
+      canCreateVirtualPorts,
       attempts: midiAttempts,
     },
   }
@@ -299,6 +308,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         data1: payload.data1,
         data2: payload.data2,
         timestampMs: payload.timestampMicros / 1000,
+        portName: activeInputDisplayName,
       })
       for (const listener of midiInputListeners) {
         listener(msg)
@@ -683,6 +693,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       },
       midi: {
         activeBackend: capabilities.midi.activeBackend,
+        canCreateVirtualPorts: capabilities.midi.canCreateVirtualPorts,
         attempts: [...capabilities.midi.attempts],
       },
     }),
@@ -844,7 +855,10 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       }
       return invoke<MidiOutputPortInfo[]>("plugin:midistage|list_midi_ports")
     },
-    selectMidiPort: async (portId?: string) => {
+    selectMidiPort: async (target?: string | SelectMidiOutputOptions) => {
+      const portId = isString(target) ? target : target?.portId
+      const displayName = isString(target) ? void 0 : target?.displayName
+      const clientName = isString(target) ? void 0 : target?.clientName
       if (capabilities.midi.activeBackend === "web-midi" && isNotNil(fallbackWebMidi)) {
         isFallbackWebMidiPortSelected = fallbackWebMidi.selectPort(portId)
         await syncNativeMidiOutObservation()
@@ -854,7 +868,11 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         return
       }
       if (isNil(portId)) {
-        await invoke<string | null>("plugin:midistage|select_midi_port", { portIndex: void 0 })
+        await invoke<string | null>("plugin:midistage|select_midi_port", {
+          portIndex: void 0,
+          displayName: void 0,
+          clientName: void 0,
+        })
         return
       }
       const ports = await invoke<MidiOutputPortInfo[]>("plugin:midistage|list_midi_ports")
@@ -864,6 +882,21 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       }
       await invoke<string | null>("plugin:midistage|select_midi_port", {
         portIndex: matched.index,
+        displayName,
+        clientName,
+      })
+    },
+    createVirtualMidiOutput: async (
+      virtualOpts?: VirtualMidiOutputOptions,
+    ): Promise<VirtualMidiPortInfo> => {
+      if (capabilities.midi.activeBackend !== "tauri-native") {
+        throw new Error(
+          "virtual_midi_requires_tauri_native: creating virtual OS MIDI output ports requires active Tauri native MIDI backend",
+        )
+      }
+      return invoke<VirtualMidiPortInfo>("plugin:midistage|create_virtual_midi_output", {
+        name: virtualOpts?.name,
+        clientName: virtualOpts?.clientName,
       })
     },
     listMidiInputPorts: async () => {
@@ -877,10 +910,13 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     },
     selectMidiInputPort: async (inputOpts?: SelectMidiInputOptions) => {
       const portId = inputOpts?.portId
+      const displayName = inputOpts?.displayName
+      const clientName = inputOpts?.clientName
       const shouldRouteToAudio = defaultTo(inputOpts?.shouldRouteToAudio, true)
       if (capabilities.midi.activeBackend === "web-midi" && isNotNil(fallbackWebMidi)) {
-        fallbackWebMidi.selectInputPort({
+        const isConnected = fallbackWebMidi.selectInputPort({
           portId,
+          displayName,
           onMessage: (message) => {
             if (shouldRouteToAudio) {
               void invoke<void>("plugin:midistage|send_live_midi", {
@@ -894,14 +930,19 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
             }
           },
         })
+        activeInputDisplayName = isConnected ? displayName : void 0
         return
       }
       if (capabilities.midi.activeBackend === "none") {
+        activeInputDisplayName = void 0
         return
       }
       if (isNil(portId)) {
+        activeInputDisplayName = void 0
         await invoke<string | null>("plugin:midistage|select_midi_input_port", {
           portIndex: void 0,
+          displayName: void 0,
+          clientName: void 0,
           shouldRouteToAudio,
         })
         return
@@ -911,10 +952,36 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       if (isNil(matched)) {
         throw new Error(`native MIDI input port not found: ${portId}`)
       }
-      await invoke<string | null>("plugin:midistage|select_midi_input_port", {
+      const selectedName = await invoke<string | null>("plugin:midistage|select_midi_input_port", {
         portIndex: matched.index,
+        displayName,
+        clientName,
         shouldRouteToAudio,
       })
+      activeInputDisplayName = isNotNil(selectedName) ? selectedName : matched.name
+    },
+    createVirtualMidiInput: async (
+      virtualOpts?: VirtualMidiInputOptions,
+    ): Promise<VirtualMidiPortInfo> => {
+      if (capabilities.midi.activeBackend !== "tauri-native") {
+        throw new Error(
+          "virtual_midi_requires_tauri_native: creating virtual OS MIDI input ports requires active Tauri native MIDI backend",
+        )
+      }
+      const shouldRouteToAudio = defaultTo(virtualOpts?.shouldRouteToAudio, true)
+      const created = await invoke<VirtualMidiPortInfo>(
+        "plugin:midistage|create_virtual_midi_input",
+        {
+          name: virtualOpts?.name,
+          clientName: virtualOpts?.clientName,
+          shouldRouteToAudio,
+        },
+      )
+      activeInputDisplayName = created.name
+      if (midiInputListeners.size > 0) {
+        ensureNativeMidiEventListener()
+      }
+      return created
     },
     subscribeMidiInput,
     onMidiIn: subscribeMidiInput,
@@ -948,6 +1015,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       listeners.clear()
       midiInputListeners.clear()
       midiOutputListeners.clear()
+      activeInputDisplayName = void 0
       isFallbackWebMidiPortSelected = false
       if (isNotNil(fallbackWebMidi)) {
         fallbackWebMidi.disconnectInput()

@@ -59,6 +59,8 @@ pub struct NativeMidiStatus {
     pub is_ready: bool,
     pub active_port_name: Option<String>,
     pub ports: Vec<NativeMidiPortInfo>,
+    #[serde(default)]
+    pub can_create_virtual_ports: bool,
     pub attempts: Vec<CapabilityAttempt>,
 }
 

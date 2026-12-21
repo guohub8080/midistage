@@ -505,9 +505,18 @@ export interface CapabilityChannelReport<TBackend extends string> {
   attempts: CapabilityAttempt[]
 }
 
+export interface MidiCapabilityReport extends CapabilityChannelReport<MidiBackendKind> {
+  /**
+   * `true` when the active native OS MIDI backend supports creating app-owned virtual MIDI ports
+   * with custom display names (`createVirtualMidiInput` / `createVirtualMidiOutput`, i.e. macOS, Linux, iOS).
+   * `false` on Windows WinMM and browser Web MIDI.
+   */
+  canCreateVirtualPorts?: boolean
+}
+
 export interface CapabilityReport {
   audio: CapabilityChannelReport<AudioBackendKind>
-  midi: CapabilityChannelReport<MidiBackendKind>
+  midi: MidiCapabilityReport
 }
 
 export interface MidiOutputPortInfo {
@@ -539,6 +548,8 @@ export interface MidiInputMessage {
   controller?: number
   /** Decoded value: CC value (`0..127`), program (`0..127`), pressure (`0..127`), or 14-bit pitch bend (`0..16383`). */
   value?: number
+  /** Display name of the active virtual or hardware MIDI input port (reflects user-chosen `name`/`displayName`). */
+  portName?: string
 }
 
 export interface MidiOutputMessage extends MidiInputMessage {
@@ -549,14 +560,59 @@ export interface MidiOutputMessage extends MidiInputMessage {
 export type MidiInputListener = (message: MidiInputMessage) => void
 export type MidiOutputListener = (message: MidiOutputMessage) => void
 
+export interface SelectMidiOutputOptions {
+  /** Output port ID from `listMidiPorts()`, or omit to disconnect. */
+  portId?: string
+  /** Optional custom display name / connection label shown in OS MIDI patchbays. */
+  displayName?: string
+  /** Optional OS MIDI client name (CoreMIDI/ALSA/JACK); defaults to `displayName` or `"midistage"`. */
+  clientName?: string
+}
+
 export interface SelectMidiInputOptions {
   /** Input port ID from `listMidiInputPorts()`, or omit to disconnect. */
   portId?: string
+  /** Optional custom display name / alias shown in `onMidiIn` events and OS MIDI connection labels. */
+  displayName?: string
+  /** Optional OS MIDI client name (CoreMIDI/ALSA/JACK); defaults to `displayName` or `"midistage-in"`. */
+  clientName?: string
   /**
    * Whether incoming hardware MIDI notes are routed directly to audio synthesis (default `true`).
    * In Tauri 2, routing happens directly inside Rust (`midir` -> `cpal`) with zero JS round-trip.
    */
   shouldRouteToAudio?: boolean
+}
+
+export interface VirtualMidiInputOptions {
+  /**
+   * User-chosen display name exposed to other apps/DAWs in the OS MIDI device list
+   * (default `"MidiStage In"`). Supported on macOS, Linux, and iOS via Tauri native `midir`.
+   */
+  name?: string
+  /** Optional OS MIDI client name (CoreMIDI/ALSA/JACK); defaults to `name`. */
+  clientName?: string
+  /**
+   * Whether MIDI notes arriving on this virtual input port route directly to Rust `cpal` audio
+   * synthesis with zero JS round-trip (default `true`).
+   */
+  shouldRouteToAudio?: boolean
+}
+
+export interface VirtualMidiOutputOptions {
+  /**
+   * User-chosen display name exposed to other apps/DAWs in the OS MIDI device list
+   * (default `"MidiStage Out"`). Supported on macOS, Linux, and iOS via Tauri native `midir`.
+   */
+  name?: string
+  /** Optional OS MIDI client name (CoreMIDI/ALSA/JACK); defaults to `name`. */
+  clientName?: string
+}
+
+export interface VirtualMidiPortInfo {
+  name: string
+  clientName: string
+  direction: "input" | "output"
+  isVirtual: true
 }
 
 export interface LiveMidiMessage {
@@ -723,9 +779,11 @@ export interface PlayerClient {
   getMidiPermissionState: () => Promise<MidiPermissionState>
   requestMidiAccess: () => Promise<MidiPermissionResult>
   listMidiPorts: () => Promise<MidiOutputPortInfo[]>
-  selectMidiPort: (portId?: string) => Promise<void>
+  selectMidiPort: (target?: string | SelectMidiOutputOptions) => Promise<void>
+  createVirtualMidiOutput: (options?: VirtualMidiOutputOptions) => Promise<VirtualMidiPortInfo>
   listMidiInputPorts: () => Promise<MidiInputPortInfo[]>
   selectMidiInputPort: (options?: SelectMidiInputOptions) => Promise<void>
+  createVirtualMidiInput: (options?: VirtualMidiInputOptions) => Promise<VirtualMidiPortInfo>
   subscribeMidiInput: (listener: MidiInputListener) => () => void
   /** Ergonomic shortcut for `subscribeMidiInput`: observes incoming hardware MIDI events (decoded). */
   onMidiIn: (listener: MidiInputListener) => () => void

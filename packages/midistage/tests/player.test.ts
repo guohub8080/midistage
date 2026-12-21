@@ -1486,6 +1486,173 @@ describe("midistage runtime and capability fallback", () => {
     }
   })
 
+  it("lets users customize virtual MIDI device display names and input/output port aliases", async () => {
+    // 1. Tauri native: createVirtualMidiInput/Output + custom displayName on existing ports
+    const tauriCalls: Array<{ cmd: string; args: unknown }> = []
+    const callbacks = new Map<number, (event: { payload?: unknown }) => void>()
+    const eventNameToCbId = new Map<string, number>()
+    let nextCbId = 300
+
+    // eslint-disable-next-line max-params -- Tauri 2 invoke(cmd, args) runtime mock
+    const mockTauriInvoke = (async (cmd: string, args?: unknown) => {
+      tauriCalls.push({ cmd, args })
+      if (cmd === "plugin:midistage|init_audio") {
+        return { isReady: true, sampleRate: 48_000, attempts: [{ backend: "cpal", isOk: true }] }
+      }
+      if (cmd === "plugin:midistage|init_midi") {
+        return {
+          isReady: true,
+          ports: [{ id: "native-midi-0", index: 0, name: "loopMIDI Port" }],
+          canCreateVirtualPorts: true,
+          attempts: [{ backend: "tauri-native-midir", isOk: true }],
+        }
+      }
+      if (cmd === "plugin:midistage|list_midi_ports") {
+        return [{ id: "native-midi-0", index: 0, name: "loopMIDI Port" }]
+      }
+      if (cmd === "plugin:midistage|list_midi_input_ports") {
+        return [{ id: "native-midi-in-0", index: 0, name: "loopMIDI Port" }]
+      }
+      if (cmd === "plugin:midistage|select_midi_input_port") {
+        const payload = args as { displayName?: string }
+        return defaultTo(payload.displayName, "loopMIDI Port")
+      }
+      if (cmd === "plugin:midistage|create_virtual_midi_input") {
+        const payload = args as { name?: string; clientName?: string }
+        const name = defaultTo(payload.name, "MidiStage In")
+        return {
+          name,
+          clientName: defaultTo(payload.clientName, name),
+          direction: "input",
+          isVirtual: true,
+        }
+      }
+      if (cmd === "plugin:midistage|create_virtual_midi_output") {
+        const payload = args as { name?: string; clientName?: string }
+        const name = defaultTo(payload.name, "MidiStage Out")
+        return {
+          name,
+          clientName: defaultTo(payload.clientName, name),
+          direction: "output",
+          isVirtual: true,
+        }
+      }
+      if (cmd === "plugin:event|listen") {
+        const listenArgs = args as { event: string; handler: number }
+        eventNameToCbId.set(listenArgs.event, listenArgs.handler)
+        return listenArgs.handler
+      }
+      return void 0
+    }) as unknown as TauriInvokeFn
+
+    Reflect.set(globalThis, "__TAURI_INTERNALS__", {
+      invoke: mockTauriInvoke,
+      transformCallback: (cb: (event: { payload?: unknown }) => void) => {
+        const id = nextCbId
+        nextCbId += 1
+        callbacks.set(id, cb)
+        return id
+      },
+    })
+
+    try {
+      const player = await createPlayer()
+      expect(player.getCapabilities().midi.canCreateVirtualPorts).toBe(true)
+
+      const receivedIn: Array<{ portName?: string; note?: number }> = []
+      const offIn = player.onMidiIn((msg) => {
+        receivedIn.push({ portName: msg.portName, note: msg.note })
+      })
+
+      const vIn = await player.createVirtualMidiInput({
+        name: "我的虚拟钢琴",
+        clientName: "ExPubStudio",
+        shouldRouteToAudio: true,
+      })
+      expect(vIn).toEqual({
+        name: "我的虚拟钢琴",
+        clientName: "ExPubStudio",
+        direction: "input",
+        isVirtual: true,
+      })
+
+      const inHandlerId = eventNameToCbId.get("midistage://midi-input")
+      callbacks.get(defaultTo(inHandlerId, -1))?.({
+        payload: { status: 0x90, data1: 60, data2: 100, timestampMicros: 1000 },
+      })
+      expect(receivedIn).toEqual([{ portName: "我的虚拟钢琴", note: 60 }])
+
+      // Switching to an existing virtual port (e.g. Windows loopMIDI) with a custom displayName alias
+      await player.selectMidiInputPort({
+        portId: "native-midi-in-0",
+        displayName: "练琴虚拟通道 A",
+      })
+      callbacks.get(defaultTo(inHandlerId, -1))?.({
+        payload: { status: 0x90, data1: 64, data2: 95, timestampMicros: 2000 },
+      })
+      expect(receivedIn[1]).toEqual({ portName: "练琴虚拟通道 A", note: 64 })
+
+      // Output port supports both custom displayName and virtual output creation
+      await player.selectMidiPort({ portId: "native-midi-0", displayName: "谱面输出通道" })
+      const vOut = await player.createVirtualMidiOutput({ name: "我的谱面虚拟输出" })
+      expect(vOut).toEqual({
+        name: "我的谱面虚拟输出",
+        clientName: "我的谱面虚拟输出",
+        direction: "output",
+        isVirtual: true,
+      })
+      expect(
+        tauriCalls.some(
+          (c) =>
+            c.cmd === "plugin:midistage|select_midi_port" &&
+            (c.args as { displayName?: string })?.displayName === "谱面输出通道",
+        ),
+      ).toBe(true)
+
+      offIn()
+      await player.dispose()
+    } finally {
+      Reflect.deleteProperty(globalThis, "__TAURI_INTERNALS__")
+    }
+
+    // 2. Pure Web: honestly reports canCreateVirtualPorts: false, rejects virtual port creation,
+    //    and still supports custom displayName when listening to an existing Web MIDI port!
+    const mockInputPort = {
+      id: "web-loop-0",
+      name: "loopMIDI Port 1",
+      onmidimessage: null as ((ev: { data?: Uint8Array; timeStamp?: number }) => void) | null,
+    }
+    vi.stubGlobal("navigator", {
+      permissions: { query: async () => ({ state: "granted" }) },
+      requestMIDIAccess: async () => ({
+        inputs: { values: () => [mockInputPort].values() },
+        outputs: { values: () => [].values() },
+      }),
+    })
+    try {
+      const webPlayer = await createWebPlayer()
+      expect(webPlayer.getCapabilities().midi.canCreateVirtualPorts).toBe(false)
+      await expect(webPlayer.createVirtualMidiInput({ name: "My Virtual" })).rejects.toThrow(
+        "virtual_midi_unsupported_in_web_midi",
+      )
+      await expect(webPlayer.createVirtualMidiOutput({ name: "My Virtual Out" })).rejects.toThrow(
+        "virtual_midi_unsupported_in_web_midi",
+      )
+
+      const webPortNames: Array<string | undefined> = []
+      const offWeb = webPlayer.onMidiIn((m) => {
+        webPortNames.push(m.portName)
+      })
+      await webPlayer.selectMidiInputPort({ portId: "web-loop-0", displayName: "自定义显示名" })
+      mockInputPort.onmidimessage?.({ data: new Uint8Array([0x90, 69, 90]), timeStamp: 12 })
+      expect(webPortNames).toEqual(["自定义显示名"])
+      offWeb()
+      await webPlayer.dispose()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {
     const testDir = path.dirname(fileURLToPath(import.meta.url))
     const webDir = path.resolve(testDir, "..", "src", "web")

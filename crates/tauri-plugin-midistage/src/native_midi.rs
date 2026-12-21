@@ -13,9 +13,44 @@ enum MidiWorkerCommand {
     SendBatch(Vec<RawMidiPacket>),
     SelectPort {
         port_index: Option<usize>,
+        display_name: Option<String>,
+        client_name: Option<String>,
         reply: Sender<Result<Option<String>, NativeError>>,
     },
+    CreateVirtualPort {
+        port_name: String,
+        client_name: String,
+        reply: Sender<Result<String, NativeError>>,
+    },
     Shutdown,
+}
+
+const DEFAULT_MIDI_OUT_CLIENT: &str = "midistage";
+const DEFAULT_MIDI_OUT_PORT: &str = "midistage-out";
+const DEFAULT_MIDI_IN_CLIENT: &str = "midistage-in";
+const DEFAULT_MIDI_IN_PORT: &str = "midistage-in";
+
+pub const CAN_CREATE_VIRTUAL_MIDI_PORTS: bool = cfg!(all(unix, not(target_os = "android")));
+
+pub(crate) fn sanitize_midi_display_name(
+    raw: Option<&str>,
+    fallback: &str,
+) -> Result<String, NativeError> {
+    match raw {
+        None => Ok(fallback.to_owned()),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(fallback.to_owned());
+            }
+            if trimmed.bytes().any(|b| b == 0) {
+                return Err(NativeError::Midi(
+                    "MIDI port display name must not contain NUL bytes".to_owned(),
+                ));
+            }
+            Ok(trimmed.to_owned())
+        }
+    }
 }
 
 pub struct NativeMidiRouter {
@@ -77,6 +112,7 @@ impl NativeMidiRouter {
             is_ready: true,
             active_port_name: None,
             ports: probe_ports,
+            can_create_virtual_ports: CAN_CREATE_VIRTUAL_MIDI_PORTS,
             attempts,
         };
 
@@ -118,10 +154,39 @@ impl NativeMidiRouter {
     }
 
     pub fn select_port(&self, port_index: Option<usize>) -> Result<Option<String>, NativeError> {
+        self.select_port_named(port_index, None, None)
+    }
+
+    pub fn select_port_named(
+        &self,
+        port_index: Option<usize>,
+        display_name: Option<String>,
+        client_name: Option<String>,
+    ) -> Result<Option<String>, NativeError> {
         let (reply_tx, reply_rx) = bounded(1);
         self.cmd_tx
             .send(MidiWorkerCommand::SelectPort {
                 port_index,
+                display_name,
+                client_name,
+                reply: reply_tx,
+            })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        reply_rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn create_virtual_port(
+        &self,
+        port_name: Option<&str>,
+        client_name: Option<&str>,
+    ) -> Result<String, NativeError> {
+        let resolved_port = sanitize_midi_display_name(port_name, "MidiStage Out")?;
+        let resolved_client = sanitize_midi_display_name(client_name, &resolved_port)?;
+        let (reply_tx, reply_rx) = bounded(1);
+        self.cmd_tx
+            .send(MidiWorkerCommand::CreateVirtualPort {
+                port_name: resolved_port,
+                client_name: resolved_client,
                 reply: reply_tx,
             })
             .map_err(|_| NativeError::ChannelClosed)?;
@@ -139,6 +204,7 @@ impl NativeMidiRouter {
                 is_ready: true,
                 active_port_name: active,
                 ports,
+                can_create_virtual_ports: CAN_CREATE_VIRTUAL_MIDI_PORTS,
                 attempts: vec![CapabilityAttempt {
                     backend: "tauri-native-midir".to_owned(),
                     is_ok: true,
@@ -149,6 +215,7 @@ impl NativeMidiRouter {
                 is_ready: false,
                 active_port_name: active,
                 ports: Vec::new(),
+                can_create_virtual_ports: CAN_CREATE_VIRTUAL_MIDI_PORTS,
                 attempts: vec![CapabilityAttempt {
                     backend: "tauri-native-midir".to_owned(),
                     is_ok: false,
@@ -207,7 +274,12 @@ fn midi_worker_loop(
                     }
                 }
             }
-            MidiWorkerCommand::SelectPort { port_index, reply } => {
+            MidiWorkerCommand::SelectPort {
+                port_index,
+                display_name,
+                client_name,
+                reply,
+            } => {
                 // Close previous connection first.
                 connection = None;
                 let result = match port_index {
@@ -217,7 +289,12 @@ fn midi_worker_loop(
                         }
                         Ok(None)
                     }
-                    Some(idx) => connect_port_by_index(idx).map(|(conn, name)| {
+                    Some(idx) => connect_port_by_index(
+                        idx,
+                        display_name.as_deref(),
+                        client_name.as_deref(),
+                    )
+                    .map(|(conn, name)| {
                         connection = Some(conn);
                         if let Ok(mut guard) = active_port_name.lock() {
                             *guard = Some(name.clone());
@@ -227,25 +304,79 @@ fn midi_worker_loop(
                 };
                 let _ = reply.send(result);
             }
+            MidiWorkerCommand::CreateVirtualPort {
+                port_name,
+                client_name,
+                reply,
+            } => {
+                connection = None;
+                let result = create_virtual_output_connection(&client_name, &port_name).map(|conn| {
+                    connection = Some(conn);
+                    if let Ok(mut guard) = active_port_name.lock() {
+                        *guard = Some(port_name.clone());
+                    }
+                    port_name
+                });
+                let _ = reply.send(result);
+            }
             MidiWorkerCommand::Shutdown => break,
         }
     }
 }
 
-fn connect_port_by_index(index: usize) -> Result<(MidiOutputConnection, String), NativeError> {
+fn connect_port_by_index(
+    index: usize,
+    display_name: Option<&str>,
+    client_name: Option<&str>,
+) -> Result<(MidiOutputConnection, String), NativeError> {
+    let conn_label = sanitize_midi_display_name(display_name, DEFAULT_MIDI_OUT_PORT)?;
+    let resolved_client = sanitize_midi_display_name(
+        client_name.or(display_name),
+        DEFAULT_MIDI_OUT_CLIENT,
+    )?;
     let midi_out =
-        MidiOutput::new("midistage").map_err(|err| NativeError::Midi(err.to_string()))?;
+        MidiOutput::new(&resolved_client).map_err(|err| NativeError::Midi(err.to_string()))?;
     let ports = midi_out.ports();
     let port = ports
         .get(index)
         .ok_or_else(|| NativeError::Midi(format!("MIDI port index {index} out of range")))?;
-    let name = midi_out
+    let os_name = midi_out
         .port_name(port)
         .unwrap_or_else(|_| format!("MIDI Output {index}"));
+    let reported_name = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(os_name);
     let conn = midi_out
-        .connect(port, "midistage-out")
+        .connect(port, &conn_label)
         .map_err(|err| NativeError::Midi(err.to_string()))?;
-    Ok((conn, name))
+    Ok((conn, reported_name))
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn create_virtual_output_connection(
+    client_name: &str,
+    port_name: &str,
+) -> Result<MidiOutputConnection, NativeError> {
+    use midir::os::unix::VirtualOutput;
+
+    let midi_out =
+        MidiOutput::new(client_name).map_err(|err| NativeError::Midi(err.to_string()))?;
+    midi_out
+        .create_virtual(port_name)
+        .map_err(|err| NativeError::Midi(err.to_string()))
+}
+
+#[cfg(not(all(unix, not(target_os = "android"))))]
+fn create_virtual_output_connection(
+    _client_name: &str,
+    _port_name: &str,
+) -> Result<MidiOutputConnection, NativeError> {
+    Err(NativeError::Midi(
+        "virtual_midi_unsupported_on_platform: this OS does not allow app-created virtual MIDI ports via midir (on Windows, create a port in loopMIDI or Windows MIDI Services and connect via selectMidiPort with a custom displayName)"
+            .to_owned(),
+    ))
 }
 
 /// Real-time hardware MIDI Input router powered by `midir::MidiInput`.
@@ -299,6 +430,29 @@ impl NativeMidiInputRouter {
     where
         F: Fn(u8, u8, u8) + Send + 'static,
     {
+        self.select_input_port_named(
+            port_index,
+            None,
+            None,
+            should_route_to_audio,
+            on_audio_midi,
+            ui_event_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_input_port_named<F>(
+        &self,
+        port_index: Option<usize>,
+        display_name: Option<&str>,
+        client_name: Option<&str>,
+        should_route_to_audio: bool,
+        on_audio_midi: F,
+        ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+    ) -> Result<Option<String>, NativeError>
+    where
+        F: Fn(u8, u8, u8) + Send + 'static,
+    {
         // Drop any previous MIDI input connection first.
         if let Ok(mut guard) = self.connection.lock() {
             *guard = None;
@@ -311,22 +465,33 @@ impl NativeMidiInputRouter {
             return Ok(None);
         };
 
+        let conn_label = sanitize_midi_display_name(display_name, DEFAULT_MIDI_IN_PORT)?;
+        let resolved_client = sanitize_midi_display_name(
+            client_name.or(display_name),
+            DEFAULT_MIDI_IN_CLIENT,
+        )?;
+
         let mut midi_in =
-            MidiInput::new("midistage-in").map_err(|err| NativeError::Midi(err.to_string()))?;
+            MidiInput::new(&resolved_client).map_err(|err| NativeError::Midi(err.to_string()))?;
         midi_in.ignore(Ignore::Sysex | Ignore::Time | Ignore::ActiveSense);
 
         let ports = midi_in.ports();
         let port = ports.get(index).ok_or_else(|| {
             NativeError::Midi(format!("MIDI input port index {index} out of range"))
         })?;
-        let port_name = midi_in
+        let os_port_name = midi_in
             .port_name(port)
             .unwrap_or_else(|_| format!("MIDI Input {index}"));
+        let reported_name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(os_port_name);
 
         let conn = midi_in
             .connect(
                 port,
-                "midistage-in",
+                &conn_label,
                 move |timestamp_micros, message, _| {
                     if let Some((status, data1, data2)) = parse_channel_voice_bytes(message) {
                         if should_route_to_audio {
@@ -350,10 +515,107 @@ impl NativeMidiInputRouter {
             *guard = Some(conn);
         }
         if let Ok(mut name_guard) = self.active_port_name.lock() {
-            *name_guard = Some(port_name.clone());
+            *name_guard = Some(reported_name.clone());
         }
-        Ok(Some(port_name))
+        Ok(Some(reported_name))
     }
+
+    /// Creates a virtual OS MIDI input port with a user-chosen display name (supported on macOS,
+    /// Linux, and iOS via CoreMIDI / ALSA / JACK) and routes incoming MIDI notes directly to `cpal`.
+    pub fn create_virtual_input<F>(
+        &self,
+        port_name: Option<&str>,
+        client_name: Option<&str>,
+        should_route_to_audio: bool,
+        on_audio_midi: F,
+        ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+    ) -> Result<(String, String), NativeError>
+    where
+        F: Fn(u8, u8, u8) + Send + 'static,
+    {
+        let resolved_port = sanitize_midi_display_name(port_name, "MidiStage In")?;
+        let resolved_client = sanitize_midi_display_name(client_name, &resolved_port)?;
+
+        // Drop any previous MIDI input connection first.
+        if let Ok(mut guard) = self.connection.lock() {
+            *guard = None;
+        }
+        if let Ok(mut name_guard) = self.active_port_name.lock() {
+            *name_guard = None;
+        }
+
+        let conn = create_virtual_input_connection(
+            &resolved_client,
+            &resolved_port,
+            should_route_to_audio,
+            on_audio_midi,
+            ui_event_tx,
+        )?;
+
+        if let Ok(mut guard) = self.connection.lock() {
+            *guard = Some(conn);
+        }
+        if let Ok(mut name_guard) = self.active_port_name.lock() {
+            *name_guard = Some(resolved_port.clone());
+        }
+        Ok((resolved_port, resolved_client))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn create_virtual_input_connection<F>(
+    client_name: &str,
+    port_name: &str,
+    should_route_to_audio: bool,
+    on_audio_midi: F,
+    ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+) -> Result<MidiInputConnection<()>, NativeError>
+where
+    F: Fn(u8, u8, u8) + Send + 'static,
+{
+    use midir::os::unix::VirtualInput;
+
+    let mut midi_in =
+        MidiInput::new(client_name).map_err(|err| NativeError::Midi(err.to_string()))?;
+    midi_in.ignore(Ignore::Sysex | Ignore::Time | Ignore::ActiveSense);
+    midi_in
+        .create_virtual(
+            port_name,
+            move |timestamp_micros, message, _| {
+                if let Some((status, data1, data2)) = parse_channel_voice_bytes(message) {
+                    if should_route_to_audio {
+                        on_audio_midi(status, data1, data2);
+                    }
+                    if let Some(ref tx) = ui_event_tx {
+                        let _ = tx.try_send(NativeMidiInputMessage {
+                            status,
+                            data1,
+                            data2,
+                            timestamp_micros,
+                        });
+                    }
+                }
+            },
+            (),
+        )
+        .map_err(|err| NativeError::Midi(err.to_string()))
+}
+
+#[cfg(not(all(unix, not(target_os = "android"))))]
+fn create_virtual_input_connection<F>(
+    _client_name: &str,
+    _port_name: &str,
+    _should_route_to_audio: bool,
+    _on_audio_midi: F,
+    _ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+) -> Result<MidiInputConnection<()>, NativeError>
+where
+    F: Fn(u8, u8, u8) + Send + 'static,
+{
+    Err(NativeError::Midi(
+        "virtual_midi_unsupported_on_platform: this OS does not allow app-created virtual MIDI ports via midir (on Windows, create a port in loopMIDI or Windows MIDI Services and select it via selectMidiInputPort with a custom displayName)"
+            .to_owned(),
+    ))
 }
 
 /// Parses a raw 2- or 3-byte MIDI channel voice message into `(status, data1, data2)`.
@@ -385,6 +647,34 @@ mod tests {
         assert_eq!(parse_channel_voice_bytes(&[0xF8]), None);
         assert_eq!(parse_channel_voice_bytes(&[0x90, 60]), None);
         assert_eq!(parse_channel_voice_bytes(&[]), None);
+    }
+
+    #[test]
+    fn sanitizes_virtual_and_custom_midi_display_names() {
+        assert_eq!(
+            sanitize_midi_display_name(None, "MidiStage In").expect("fallback name"),
+            "MidiStage In"
+        );
+        assert_eq!(
+            sanitize_midi_display_name(Some("   "), "MidiStage In").expect("blank fallback"),
+            "MidiStage In"
+        );
+        assert_eq!(
+            sanitize_midi_display_name(Some("  我的虚拟钢琴  "), "MidiStage In")
+                .expect("trimmed unicode display name"),
+            "我的虚拟钢琴"
+        );
+        assert!(sanitize_midi_display_name(Some("bad\0port"), "MidiStage In").is_err());
+
+        #[cfg(not(all(unix, not(target_os = "android"))))]
+        {
+            const _: () = assert!(!CAN_CREATE_VIRTUAL_MIDI_PORTS);
+            let router = NativeMidiInputRouter::new();
+            let err = router
+                .create_virtual_input(Some("My Virtual Piano"), None, false, |_, _, _| {}, None)
+                .expect_err("Windows WinMM should honestly report unsupported virtual port creation");
+            assert!(err.to_string().contains("virtual_midi_unsupported_on_platform"));
+        }
     }
 }
 

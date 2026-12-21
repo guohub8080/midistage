@@ -9,8 +9,10 @@ Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sam
 - `allow-init-midi`
 - `allow-list-midi-ports`
 - `allow-select-midi-port`
+- `allow-create-virtual-midi-output`
 - `allow-list-midi-input-ports`
 - `allow-select-midi-input-port`
+- `allow-create-virtual-midi-input`
 - `allow-set-observe-midi-output`
 - `allow-send-live-midi`
 - `allow-set-live-soundfont`
@@ -84,6 +86,58 @@ Enables the clear_soundfont command without any pre-configured scope.
 <td>
 
 Denies the clear_soundfont command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-create-virtual-midi-input`
+
+</td>
+<td>
+
+Enables the create_virtual_midi_input command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-create-virtual-midi-input`
+
+</td>
+<td>
+
+Denies the create_virtual_midi_input command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-create-virtual-midi-output`
+
+</td>
+<td>
+
+Enables the create_virtual_midi_output command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-create-virtual-midi-output`
+
+</td>
+<td>
+
+Denies the create_virtual_midi_output command without any pre-configured scope.
 
 </td>
 </tr>

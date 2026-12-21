@@ -307,6 +307,30 @@
           "markdownDescription": "Denies the clear_soundfont command without any pre-configured scope."
         },
         {
+          "description": "Enables the create_virtual_midi_input command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-virtual-midi-input",
+          "markdownDescription": "Enables the create_virtual_midi_input command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_virtual_midi_input command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-virtual-midi-input",
+          "markdownDescription": "Denies the create_virtual_midi_input command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the create_virtual_midi_output command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-virtual-midi-output",
+          "markdownDescription": "Enables the create_virtual_midi_output command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_virtual_midi_output command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-virtual-midi-output",
+          "markdownDescription": "Denies the create_virtual_midi_output command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_playhead command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-playhead",
@@ -871,10 +895,10 @@
           "markdownDescription": "Denies the unregister_soundfont command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-list-midi-input-ports`\n- `allow-select-midi-input-port`\n- `allow-set-observe-midi-output`\n- `allow-send-live-midi`\n- `allow-set-live-soundfont`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-resolve-soundfont-manifest`\n- `allow-register-soundfont-resource`\n- `allow-load-soundfont-slot-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-register-synth-json`\n- `allow-register-synth-file`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`",
+          "description": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-create-virtual-midi-output`\n- `allow-list-midi-input-ports`\n- `allow-select-midi-input-port`\n- `allow-create-virtual-midi-input`\n- `allow-set-observe-midi-output`\n- `allow-send-live-midi`\n- `allow-set-live-soundfont`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-resolve-soundfont-manifest`\n- `allow-register-soundfont-resource`\n- `allow-load-soundfont-slot-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-register-synth-json`\n- `allow-register-synth-file`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-list-midi-input-ports`\n- `allow-select-midi-input-port`\n- `allow-set-observe-midi-output`\n- `allow-send-live-midi`\n- `allow-set-live-soundfont`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-resolve-soundfont-manifest`\n- `allow-register-soundfont-resource`\n- `allow-load-soundfont-slot-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-register-synth-json`\n- `allow-register-synth-file`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`"
+          "markdownDescription": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-create-virtual-midi-output`\n- `allow-list-midi-input-ports`\n- `allow-select-midi-input-port`\n- `allow-create-virtual-midi-input`\n- `allow-set-observe-midi-output`\n- `allow-send-live-midi`\n- `allow-set-live-soundfont`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-resolve-soundfont-manifest`\n- `allow-register-soundfont-resource`\n- `allow-load-soundfont-slot-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-register-synth-json`\n- `allow-register-synth-file`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`"
         }
       ]
     }

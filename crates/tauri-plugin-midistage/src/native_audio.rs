@@ -296,6 +296,7 @@ impl NativeMidiStage {
             is_ready: false,
             active_port_name: None,
             ports: Vec::new(),
+            can_create_virtual_ports: crate::native_midi::CAN_CREATE_VIRTUAL_MIDI_PORTS,
             attempts: vec![CapabilityAttempt {
                 backend: "tauri-native-midir".to_owned(),
                 is_ok: false,
@@ -316,13 +317,22 @@ impl NativeMidiStage {
     }
 
     pub fn select_midi_port(&self, port_index: Option<usize>) -> Result<Option<String>, NativeError> {
+        self.select_midi_port_named(port_index, None, None)
+    }
+
+    pub fn select_midi_port_named(
+        &self,
+        port_index: Option<usize>,
+        display_name: Option<String>,
+        client_name: Option<String>,
+    ) -> Result<Option<String>, NativeError> {
         let selected = {
             let guard = self
                 .midi_router
                 .lock()
                 .map_err(|_| NativeError::Midi("MIDI router lock poisoned".to_owned()))?;
             match guard.as_ref() {
-                Some(router) => router.select_port(port_index)?,
+                Some(router) => router.select_port_named(port_index, display_name, client_name)?,
                 None => return Err(NativeError::Midi("native MIDI router unavailable".to_owned())),
             }
         };
@@ -330,6 +340,27 @@ impl NativeMidiStage {
             .store(selected.is_some(), Ordering::Relaxed);
         self.sync_emit_external_midi();
         Ok(selected)
+    }
+
+    pub fn create_virtual_midi_output(
+        &self,
+        port_name: Option<&str>,
+        client_name: Option<&str>,
+    ) -> Result<String, NativeError> {
+        let created_name = {
+            let guard = self
+                .midi_router
+                .lock()
+                .map_err(|_| NativeError::Midi("MIDI router lock poisoned".to_owned()))?;
+            match guard.as_ref() {
+                Some(router) => router.create_virtual_port(port_name, client_name)?,
+                None => return Err(NativeError::Midi("native MIDI router unavailable".to_owned())),
+            }
+        };
+        self.is_midi_out_port_selected
+            .store(true, Ordering::Relaxed);
+        self.sync_emit_external_midi();
+        Ok(created_name)
     }
 
     /// Attaches or detaches a non-blocking observer channel for outgoing engine MIDI batches
@@ -362,12 +393,55 @@ impl NativeMidiStage {
         should_route_to_audio: bool,
         ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
     ) -> Result<Option<String>, NativeError> {
-        let tx = self.audio_cmd_tx.clone();
-        self.midi_in_router.select_input_port(
+        self.select_midi_input_port_named(
             port_index,
+            None,
+            None,
+            should_route_to_audio,
+            ui_event_tx,
+        )
+    }
+
+    pub fn select_midi_input_port_named(
+        &self,
+        port_index: Option<usize>,
+        display_name: Option<&str>,
+        client_name: Option<&str>,
+        should_route_to_audio: bool,
+        ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+    ) -> Result<Option<String>, NativeError> {
+        let tx = self.audio_cmd_tx.clone();
+        self.midi_in_router.select_input_port_named(
+            port_index,
+            display_name,
+            client_name,
             should_route_to_audio,
             move |status, data1, data2| {
                 // Direct hardware MIDI -> cpal audio thread with zero JS round-trip!
+                let _ = tx.try_send(AudioCommand::LiveMidi {
+                    status,
+                    data1,
+                    data2,
+                });
+            },
+            ui_event_tx,
+        )
+    }
+
+    pub fn create_virtual_midi_input(
+        &self,
+        port_name: Option<&str>,
+        client_name: Option<&str>,
+        should_route_to_audio: bool,
+        ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+    ) -> Result<(String, String), NativeError> {
+        let tx = self.audio_cmd_tx.clone();
+        self.midi_in_router.create_virtual_input(
+            port_name,
+            client_name,
+            should_route_to_audio,
+            move |status, data1, data2| {
+                // Direct virtual MIDI IN -> cpal audio thread with zero JS round-trip!
                 let _ = tx.try_send(AudioCommand::LiveMidi {
                     status,
                     data1,

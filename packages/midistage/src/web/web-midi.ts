@@ -249,7 +249,11 @@ export class WebMidiManager {
     }
   }
 
-  selectInputPort(args: { portId?: string; onMessage?: MidiInputListener }): boolean {
+  selectInputPort(args: {
+    portId?: string
+    displayName?: string
+    onMessage?: MidiInputListener
+  }): boolean {
     this.disconnectInput()
     if (isNil(args.portId)) {
       return false
@@ -260,6 +264,9 @@ export class WebMidiManager {
     for (const input of this.#access.inputs.values()) {
       if (input.id === args.portId) {
         this.#selectedInput = input
+        const trimmedCustom = isNotNil(args.displayName) ? args.displayName.trim() : ""
+        const resolvedPortName =
+          trimmedCustom.length > 0 ? trimmedCustom : defaultTo(input.name, input.id)
         input.onmidimessage = (event: WebMidiMessageEventLike) => {
           const data = event.data
           if (isNil(data) || data.length < 2) {
@@ -279,6 +286,7 @@ export class WebMidiManager {
                 data1,
                 data2,
                 timestampMs: defaultTo(event.timeStamp, Date.now()),
+                portName: resolvedPortName,
               }),
             )
           }
