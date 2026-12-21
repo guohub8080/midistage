@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-and-wasm:
+    name: Rust & WASM (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio/MIDI dev libs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust unit & integration tests
+        run: cargo test
+
+      - name: Build WASM release binary
+        run: cargo build --profile wasm-release --target wasm32-unknown-unknown -p midistage-wasm
+
+  ts-and-packaging:
+    name: TypeScript, WASM E2E & Pure Packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM + TS SDK + Pure Packaging check
+        run: pnpm run build
+
+      - name: ESLint
+        run: pnpm exec eslint .
+
+      - name: TypeScript typecheck
+        run: pnpm exec tsc --noEmit
+
+      - name: Vitest (including compiled WASM E2E)
+        run: pnpm --filter midistage test
+
+      - name: npm pack dry-run
+        working-directory: packages/midistage
+        run: npm pack --dry-run
+
+      - name: Tarball isolated install smoke test
+        run: |
+          mkdir -p dev_temp/ci-pack-smoke
+          cd packages/midistage
+          TARBALL=$(npm pack --pack-destination ../../dev_temp/ci-pack-smoke | tail -n 1)
+          cd ../../dev_temp/ci-pack-smoke
+          printf 'packages:\n  - "."\n' > pnpm-workspace.yaml
+          printf '{"name":"smoke","private":true,"type":"module"}\n' > package.json
+          pnpm add "./$TARBALL"
+          node -e 'import("midistage/web").then(m => { if (!m.createWebPlayer) process.exit(1); console.log("smoke ok"); })'

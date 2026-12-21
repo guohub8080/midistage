@@ -4,6 +4,7 @@ members = [
     "crates/midistage-core",
     "crates/midistage-wasm",
     "crates/tauri-plugin-midistage",
+    "crates/midistage-sf2-split",
 ]
 
 [workspace.package]

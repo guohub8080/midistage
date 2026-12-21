@@ -15,6 +15,21 @@
 | **L2 WebAssembly 壳** | [crates/midistage-wasm](./crates/midistage-wasm) | 单线程极简 `extern "C"` 裸 ABI（零 `wasm-bindgen`、零 `SharedArrayBuffer`） |
 | **L2 Tauri 2 插件** | [crates/tauri-plugin-midistage](./crates/tauri-plugin-midistage) | 原生 `cpal` 音频（设备回退 + 防切换竞态）+ `midir` 硬件 MIDI（Android < API 29 自动降级） |
 | **L3 TypeScript SDK** | [packages/midistage](./packages/midistage) | Subpath Exports（`.` / `./web` / `./tauri` / `./worklet` / `./wasm`）与 `SoundBankProvider` 协议 |
+| **L4 离线 SF2 裁片 CLI** | [crates/midistage-sf2-split](./crates/midistage-sf2-split) | 纯 Rust RIFF/SF2.01 离线按 `(bank, program)` 裁片工具，生成 `manifest.json` + 单乐器微型 `.sf2` |
+| **零依赖网页 Demo** | [examples/web-demo](./examples/web-demo) | 无构建器、无 COOP/COEP 响应头，执行 `pnpm run build && pnpm run demo` 即可浏览器实听 |
+
+## 快速命令
+
+```bash
+# 编译 WASM + TypeScript SDK（含纯打包硬校验）
+pnpm run build
+
+# 启动零 COOP/COEP 本地浏览器试听页（http://127.0.0.1:4173）
+pnpm run demo
+
+# 离线裁剪 SoundFont（生成单乐器切片 + manifest.json）
+cargo run -p midistage-sf2-split -- path/to/bank.sf2 --out dev_temp/sf2-slices
+```
 
 详细设计规范见 [spec/README.md](./spec/README.md)：
 - [架构、分层与纯打包规范](./spec/architecture-and-packaging.md)

@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: Build Prebuilt Tarball, GitHub Release & dist Tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=dist-${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM + TS SDK + Verify Pure Packaging
+        run: pnpm run build
+
+      - name: Run full TS & WASM E2E verification
+        run: |
+          pnpm exec eslint .
+          pnpm exec tsc --noEmit
+          pnpm --filter midistage test
+
+      - name: Pack npm tarball
+        id: pack
+        working-directory: packages/midistage
+        run: |
+          mkdir -p ../../dev_temp/release-artifacts
+          TARBALL=$(npm pack --pack-destination ../../dev_temp/release-artifacts | tail -n 1)
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+          echo "tarball_path=dev_temp/release-artifacts/${TARBALL}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload prebuilt .tgz to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: ${{ steps.pack.outputs.tarball_path }}
+          generate_release_notes: true
+
+      - name: Publish prebuilt orphan dist branch & dist-v* tag for direct github install
+        run: |
+          node scripts/prepare-dist-release.mjs dev_temp/dist-release
+          cd dev_temp/dist-release
+          git init -b dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json README.md LICENSE-MIT LICENSE-APACHE dist
+          git commit -m "release: prebuilt midistage ${{ steps.meta.outputs.tag }}"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin dist:dist
+          git tag -f "${{ steps.meta.outputs.dist_tag }}"
+          git push --force origin "refs/tags/${{ steps.meta.outputs.dist_tag }}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish to npm registry (when NPM_TOKEN secret is configured)
+        if: ${{ env.HAS_NPM_TOKEN == 'true' }}
+        working-directory: packages/midistage
+        env:
+          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public

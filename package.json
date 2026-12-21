@@ -7,6 +7,8 @@
     "build:wasm": "cargo build --profile wasm-release --target wasm32-unknown-unknown -p midistage-wasm",
     "build:ts": "pnpm --filter midistage build",
     "build": "pnpm run build:wasm && pnpm run build:ts",
+    "demo": "node examples/web-demo/serve.mjs",
+    "pack:dist-preview": "node scripts/prepare-dist-release.mjs dev_temp/dist-release-preview",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test:ts": "pnpm --filter midistage test"

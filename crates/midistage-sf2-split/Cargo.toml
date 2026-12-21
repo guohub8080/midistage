@@ -1,0 +1,18 @@
+[package]
+name = "midistage-sf2-split"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Offline SoundFont 2 (.sf2) per-instrument slicer CLI generating manifest.json + micro .sf2 slices for midistage"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+midistage-core = { path = "../midistage-core" }

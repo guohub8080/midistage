@@ -1589,6 +1589,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "midistage-sf2-split"
+version = "0.1.0"
+dependencies = [
+ "midistage-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "midistage-wasm"
 version = "0.1.0"
 dependencies = [

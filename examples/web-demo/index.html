@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>midistage/web — Zero-COOP/COEP WASM MIDI Stage Demo</title>
+    <script type="importmap">
+      {
+        "imports": {
+          "midistage/web": "/dist/web.js",
+          "es-toolkit/compat": "/vendor/es-toolkit/compat/index.mjs",
+          "es-toolkit/predicate": "/vendor/es-toolkit/predicate/index.mjs"
+        }
+      }
+    </script>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0f1117;
+        --panel: #171b24;
+        --border: #2a3142;
+        --accent: #5eead4;
+        --accent-2: #60a5fa;
+        --text: #e6edf3;
+        --muted: #94a3b8;
+        --danger: #f87171;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+      }
+      .wrap {
+        max-width: 1020px;
+        margin: 0 auto;
+        padding: 24px 18px 48px;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 18px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 1.45rem;
+        letter-spacing: -0.01em;
+      }
+      .badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .badge {
+        font-size: 0.78rem;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .badge strong {
+        color: var(--accent);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 14px;
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px;
+        margin-bottom: 14px;
+      }
+      .card h2 {
+        margin: 0 0 12px;
+        font-size: 0.95rem;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+      }
+      button {
+        cursor: pointer;
+        border: 1px solid var(--border);
+        background: #222938;
+        color: var(--text);
+        padding: 8px 14px;
+        border-radius: 8px;
+        font-size: 0.88rem;
+        font-weight: 600;
+      }
+      button:hover {
+        border-color: var(--accent);
+      }
+      button.primary {
+        background: var(--accent);
+        color: #0b1116;
+        border-color: transparent;
+      }
+      button.active {
+        background: var(--accent-2);
+        color: #09101a;
+        border-color: transparent;
+      }
+      input[type="range"] {
+        accent-color: var(--accent);
+      }
+      select,
+      input[type="number"] {
+        background: #0d1018;
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 8px;
+      }
+      .lcd {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(110px, 1fr));
+        gap: 10px;
+        background: #0b0e14;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 12px;
+        margin: 12px 0;
+        font-variant-numeric: tabular-nums;
+      }
+      .lcd-label {
+        font-size: 0.72rem;
+        color: var(--muted);
+      }
+      .lcd-val {
+        font-size: 1.25rem;
+        font-weight: 700;
+        color: var(--accent);
+      }
+      .dropzone {
+        border: 1px dashed var(--border);
+        border-radius: 10px;
+        padding: 12px;
+        text-align: center;
+        color: var(--muted);
+        font-size: 0.86rem;
+      }
+      .dropzone.dragover {
+        border-color: var(--accent);
+        color: var(--text);
+      }
+      .pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .pill {
+        font-size: 0.78rem;
+        padding: 3px 9px;
+        border-radius: 6px;
+        background: #101520;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .pill.lit {
+        background: rgba(94, 234, 212, 0.18);
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .track-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #101520;
+        margin-bottom: 6px;
+        font-size: 0.86rem;
+      }
+      pre {
+        margin: 0;
+        background: #0b0e14;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px;
+        font-size: 0.78rem;
+        overflow-x: auto;
+        color: #cbd5e1;
+      }
+      .status-line {
+        font-size: 0.84rem;
+        color: var(--muted);
+        margin-top: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <div>
+          <h1>midistage/web — Pure Web WASM Demo</h1>
+          <div style="color: var(--muted); font-size: 0.86rem">
+            单线程零 wasm-bindgen WASM AudioWorklet · 零 SharedArrayBuffer · 零 COOP/COEP · 0 KB 兜底首响
+          </div>
+        </div>
+        <div class="badges">
+          <span class="badge">Audio: <strong id="badge-audio">init...</strong></span>
+          <span class="badge">MIDI: <strong id="badge-midi">init...</strong></span>
+          <span class="badge">crossOriginIsolated: <strong id="badge-coi">false</strong></span>
+        </div>
+      </header>
+
+      <div class="card">
+        <h2>1. Load Score / MIDI / SoundFont (.sf2)</h2>
+        <div class="row" style="margin-bottom: 10px">
+          <button id="btn-load-demo" class="primary">Load Built-in Demo (4/4 → 7/8 → 6/8 + Accelerando)</button>
+          <label>
+            <input id="input-midi" type="file" accept=".mid,.midi" hidden />
+            <button id="btn-pick-midi" type="button">Open .mid File</button>
+          </label>
+          <label>
+            <input id="input-sf2" type="file" accept=".sf2" hidden />
+            <button id="btn-pick-sf2" type="button">Load Full .sf2</button>
+          </label>
+          <button id="btn-clear-sf2" type="button">Use 0 KB Fallback</button>
+        </div>
+        <div id="dropzone" class="dropzone">
+          Drag &amp; drop any <strong>.mid</strong> or <strong>.sf2</strong> file here (zero bundled SoundFont; 0 KB fallback sounds immediately)
+        </div>
+        <div id="status-line" class="status-line">Ready. Click "Load Built-in Demo" or drop a .mid file.</div>
+      </div>
+
+      <div class="card">
+        <h2>2. Transport &amp; Practice Controls</h2>
+        <div class="row">
+          <button id="btn-play" class="primary">Play</button>
+          <button id="btn-pause">Pause</button>
+          <button id="btn-stop">Stop</button>
+          <label class="row" style="gap: 6px; margin-left: auto">
+            <span style="font-size: 0.84rem; color: var(--muted)">Hardware MIDI:</span>
+            <select id="select-midi-port">
+              <option value="">None (Internal Synth Only)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="lcd">
+          <div>
+            <div class="lcd-label">BAR : BEAT</div>
+            <div id="lcd-barbeat" class="lcd-val">1 : 1</div>
+          </div>
+          <div>
+            <div class="lcd-label">METER</div>
+            <div id="lcd-meter" class="lcd-val">4/4</div>
+          </div>
+          <div>
+            <div class="lcd-label">TIME (s)</div>
+            <div id="lcd-time" class="lcd-val">0.00 / 0.00</div>
+          </div>
+          <div>
+            <div class="lcd-label">MEASURE / TICK</div>
+            <div id="lcd-tick" class="lcd-val">0</div>
+          </div>
+        </div>
+
+        <div style="margin: 10px 0">
+          <input id="seek-slider" type="range" min="0" max="1000" value="0" style="width: 100%" />
+        </div>
+
+        <div class="grid" style="margin-top: 12px">
+          <div class="row">
+            <label style="font-size: 0.85rem">Speed: <strong id="val-speed">1.00x</strong></label>
+            <input id="range-speed" type="range" min="0.25" max="2.0" step="0.05" value="1.0" />
+          </div>
+          <div class="row">
+            <label style="font-size: 0.85rem">Transpose (Ch10 drums exempt): <strong id="val-transpose">0 st</strong></label>
+            <input id="range-transpose" type="range" min="-12" max="12" step="1" value="0" />
+          </div>
+          <div class="row">
+            <button id="btn-loop" type="button">A-B Loop: OFF</button>
+            <button id="btn-metro" type="button">Metronome: OFF</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <h2>3. Tracks &amp; Live Cursor Notes</h2>
+          <div id="tracks-list" style="margin-bottom: 10px"></div>
+          <div style="font-size: 0.8rem; color: var(--muted); margin-bottom: 6px">Active Note IDs (Score Cursor):</div>
+          <div id="active-notes" class="pills"></div>
+          <div style="font-size: 0.8rem; color: var(--muted); margin: 10px 0 6px">Required Programs (for lazy SF2 split loading):</div>
+          <div id="req-programs" class="pills"></div>
+        </div>
+
+        <div class="card">
+          <h2>4. Capability Diagnostics</h2>
+          <pre id="diag-json">Initializing...</pre>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
