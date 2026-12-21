@@ -1,7 +1,7 @@
 import { defaultTo } from "es-toolkit/compat"
 import { isNil, isNotNil, isString } from "es-toolkit/predicate"
 
-import { decodePackedMidiOutBatch } from "../midi-event.js"
+import { decodeMidiOutputMessage, decodePackedMidiOutBatch } from "../midi-event.js"
 import { toErrorMessage } from "../runtime.js"
 import { NullSoundBankProvider } from "../soundbank.js"
 import { createSoundFontLibrary } from "../soundfont-library.js"
@@ -35,6 +35,7 @@ import type {
   VirtualMidiPortInfo,
   WebMidiPermissionMode,
   WebPlayerOptions,
+  WinmmDriverStatus,
 } from "../types.js"
 import { SilentClockBackend } from "./silent-clock.js"
 import { WebWasmBackend } from "./wasm-backend.js"
@@ -366,6 +367,29 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     }
   }
 
+  const sendMidiOut = async (message: LiveMidiMessage): Promise<void> => {
+    const cleanMsg = {
+      status: message.status & 0xff,
+      data1: message.data1 & 0x7f,
+      data2: message.data2 & 0x7f,
+    }
+    if (isNotNil(midiManager) && midiManager.hasSelectedPort()) {
+      midiManager.sendPackets([cleanMsg])
+    }
+    if (midiOutputListeners.size > 0) {
+      const decoded = decodeMidiOutputMessage({
+        sampleOffset: 0,
+        status: cleanMsg.status,
+        data1: cleanMsg.data1,
+        data2: cleanMsg.data2,
+        timestampMs: Date.now(),
+      })
+      for (const listener of midiOutputListeners) {
+        listener(decoded)
+      }
+    }
+  }
+
   return {
     getCapabilities: () => ({
       audio: {
@@ -436,8 +460,14 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     setTrackMute: (muteOpts) => activeEngine.setTrackMute(muteOpts),
     setTrackSolo: (soloOpts) => activeEngine.setTrackSolo(soloOpts),
     setMetronome: (metroOpts) => activeEngine.setMetronome(metroOpts),
+    setLocalAudioMuted: (isMuted: boolean) => activeEngine.setLocalAudioMuted(isMuted),
     getMidiPermissionState,
     requestMidiAccess,
+    getWinmmDriverStatus: async (): Promise<WinmmDriverStatus> => ({
+      isSupportedOs: false,
+      isRegistered: false,
+      portName: "MidiStage",
+    }),
     listMidiPorts: async (): Promise<MidiOutputPortInfo[]> => {
       if (isNotNil(midiManager)) {
         return midiManager.listPorts()
@@ -455,7 +485,7 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
       _options?: VirtualMidiOutputOptions,
     ): Promise<VirtualMidiPortInfo> => {
       throw new Error(
-        "virtual_midi_unsupported_in_web_midi: browser Web MIDI API cannot create OS virtual MIDI ports; run inside Tauri 2 on macOS/Linux/iOS or select an existing virtual MIDI port with selectMidiPort()",
+        "virtual_midi_unsupported_in_web_midi: browser Web MIDI API cannot create OS virtual MIDI ports; run inside Tauri 2 (macOS/Linux/iOS/Windows) or select an existing virtual MIDI port with selectMidiPort()",
       )
     },
     listMidiInputPorts: async (): Promise<MidiInputPortInfo[]> => {
@@ -469,12 +499,20 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
         return
       }
       const shouldRouteToAudio = defaultTo(inputOpts?.shouldRouteToAudio, true)
+      const shouldForwardToMidiOut = defaultTo(inputOpts?.shouldForwardToMidiOut, false)
       midiManager.selectInputPort({
         portId: inputOpts?.portId,
         displayName: inputOpts?.displayName,
         onMessage: (message) => {
           if (shouldRouteToAudio) {
             void activeEngine.sendLiveMidi({
+              status: message.status,
+              data1: message.data1,
+              data2: message.data2,
+            })
+          }
+          if (shouldForwardToMidiOut) {
+            void sendMidiOut({
               status: message.status,
               data1: message.data1,
               data2: message.data2,
@@ -490,13 +528,14 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
       _options?: VirtualMidiInputOptions,
     ): Promise<VirtualMidiPortInfo> => {
       throw new Error(
-        "virtual_midi_unsupported_in_web_midi: browser Web MIDI API cannot create OS virtual MIDI ports; run inside Tauri 2 on macOS/Linux/iOS or select an existing virtual MIDI port with selectMidiInputPort({ portId, displayName })",
+        "virtual_midi_unsupported_in_web_midi: browser Web MIDI API cannot create OS virtual MIDI ports; run inside Tauri 2 (macOS/Linux/iOS/Windows) or select an existing virtual MIDI port with selectMidiInputPort({ portId, displayName })",
       )
     },
     subscribeMidiInput,
     onMidiIn: subscribeMidiInput,
     subscribeMidiOutput,
     onMidiOut: subscribeMidiOutput,
+    sendMidiOut,
     sendLiveMidi: (message: LiveMidiMessage) => activeEngine.sendLiveMidi(message),
     setLiveSoundFont: (bindingOpts: LiveSoundFontBindingOptions) =>
       activeEngine.setLiveSoundFont(bindingOpts),

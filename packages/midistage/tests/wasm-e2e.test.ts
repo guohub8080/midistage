@@ -57,6 +57,7 @@ interface RawWasmExports {
   ms_list_soundfonts_json: (handle: number) => number
   ms_set_transpose: (handle: number, semitones: number) => number
   ms_set_emit_external_midi: (handle: number, isEnabled: number) => number
+  ms_set_local_audio_muted: (handle: number, isMuted: number) => number
   ms_set_live_soundfont: (handle: number, channel: number, idPtr: number, idLen: number) => number
   ms_send_live_midi: (handle: number, status: number, data1: number, data2: number) => number
   ms_play: (handle: number) => number
@@ -225,6 +226,25 @@ describe("compiled midistage_wasm.wasm end-to-end", () => {
       }
       expect(samplerPeak).toBeGreaterThan(0.01)
       expect(wasm.ms_unload_sample_slot(handle, 0, 0)).toBe(0)
+
+      // Verify ms_set_local_audio_muted silences PCM while preserving playhead & MIDI OUT packets.
+      expect(wasm.ms_stop(handle)).toBe(0)
+      expect(wasm.ms_set_local_audio_muted(handle, 1)).toBe(0)
+      expect(wasm.ms_play(handle)).toBe(0)
+      expect(wasm.ms_render(handle, 256)).toBe(0)
+      const mutedLeft = new Float32Array(wasm.memory.buffer, wasm.ms_left_ptr(handle), 256)
+      const mutedRight = new Float32Array(wasm.memory.buffer, wasm.ms_right_ptr(handle), 256)
+      let mutedPeak = 0
+      for (let i = 0; i < 256; i += 1) {
+        mutedPeak = Math.max(
+          mutedPeak,
+          Math.abs(defaultTo(mutedLeft[i], 0)),
+          Math.abs(defaultTo(mutedRight[i], 0)),
+        )
+      }
+      expect(mutedPeak).toBe(0)
+      expect(wasm.ms_midi_out_len(handle)).toBeGreaterThanOrEqual(16)
+      expect(wasm.ms_set_local_audio_muted(handle, 0)).toBe(0)
     } finally {
       wasm.ms_destroy(handle)
     }

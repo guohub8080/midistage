@@ -461,6 +461,13 @@ export class WebWasmBackend {
     })
   }
 
+  async setLocalAudioMuted(isMuted: boolean): Promise<void> {
+    await this.#call({
+      command: "set-local-audio-muted",
+      payload: { isMuted },
+    })
+  }
+
   async sendLiveMidi(message: LiveMidiMessage): Promise<void> {
     if (this.#audioContext.state === "suspended") {
       await this.#audioContext.resume()

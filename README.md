@@ -518,15 +518,20 @@ const offOut = player.onMidiOut((e) => {
   console.log("MIDI OUT", e.kind, e.note, e.sampleOffset)
 })
 
-// 3. 创建系统级虚拟 MIDI 设备并自定义显示名称（macOS / Linux / iOS Tauri 原生支持）
+// 3. 双向虚拟 MIDI 口（macOS / Linux / iOS 走 CoreMIDI/ALSA；Windows 走内置纯 Rust WinMM 用户态驱动，免装 loopMIDI）
 if (player.getCapabilities().midi.canCreateVirtualPorts) {
+  // 场景 A：监听外部 DAW（如 Cubase）发来的 MIDI 并用本地 SoundFont / 内置合成器出声
   await player.createVirtualMidiInput({
-    name: "我的练琴舞台 In",
+    name: "museason",
     shouldRouteToAudio: true,
+    shouldForwardToMidiOut: false, // 设为 true 可在 Rust 层零延迟 MIDI Thru 转发到 MIDI OUT
   })
-  await player.createVirtualMidiOutput({ name: "我的练琴舞台 Out" })
+  // 场景 B：作为 MIDI 发送端，把谱面播放或实时弹奏直接发给 Cubase / 硬件电钢
+  await player.createVirtualMidiOutput({ name: "museason" })
+  await player.setLocalAudioMuted(true) // 仅静音本地合成防止与 Cubase 重音，时间线/光标/MIDI OUT 照常走
+  await player.sendMidiOut({ status: 0x90, data1: 60, data2: 100 }) // 立即发送单条实时 MIDI OUT
 } else {
-  // Windows（如 loopMIDI）或 Web 端：选择已有端口并可自定义显示名
+  // 纯 Web 端：选择已有硬件或虚拟端口并可自定义显示名
   const inPorts = await player.listMidiInputPorts()
   if (inPorts[0]) {
     await player.selectMidiInputPort({
@@ -538,6 +543,25 @@ if (player.getCapabilities().midi.canCreateVirtualPorts) {
 }
 ```
 
+### Tauri 2 Rust 宿主直调（`MidiStageExt`）与 Windows 零 `loopMIDI` 驱动
+
+1. **宿主 Rust 与前端共享同一份引擎实例与音色注册表**（`tauri_plugin_midistage::MidiStageExt`）：
+   ```rust
+   use tauri_plugin_midistage::MidiStageExt;
+
+   // 在 Tauri setup 或自定义 command 中直接调用，与前端 createPlayer() 共享同一份 SoundFont/Sampler 注册表
+   app.midistage().ensure_started(None)?;
+   app.midistage().with_stage(|stage| {
+       stage.create_virtual_midi_input_full(Some("museason"), None, true, false, None)?;
+       stage.create_virtual_midi_output(Some("museason"), None)?;
+       Ok(())
+   })?;
+   ```
+2. **Windows 免装 `loopMIDI` 双向虚拟 MIDI 驱动（`crates/midistage-winmm-drv`，MIT / Apache-2.0）**：
+   - 纯 Rust Clean-Room 用户态 WinMM DLL（`midistage_winmm.dll`，无 `.sys` 内核驱动、免 EV 签名），经 Windows Named Pipe 与 `tauri-plugin-midistage` 双向通信；
+   - 安装包（NSIS / MSI）只需以管理员权限执行一次 `midistage-winmm-setup install --dll <path>\midistage_winmm.dll --name museason` 注册到 `Drivers32`（`midi1..midi9`），Cubase / Ableton / Studio One 即可直接看到名为 `museason` 的双向 MIDI 端口；
+   - 运行时可通过 `await player.getWinmmDriverStatus()` 检查是否已注册，日常改名无需管理员权限（写 `HKCU`）。
+
 ---
 
 ## 仓库模块
@@ -546,7 +570,8 @@ if (player.getCapabilities().midi.canCreateVirtualPorts) {
 |---|---|---|
 | **L1 纯 Rust 核心** | [crates/midistage-core](./crates/midistage-core) | 零平台 I/O：`midly` SMF 解析、`PlaybackScore`、变拍号/变速（含线性 BPM 渐快渐慢）前缀和二分、`MidiStateChaser`、A-B 循环防粘键、移调免鼓轨、节拍器、SF2/SF3 分槽合成 + 纯 Sampler + 5 引擎算法合成核 + 24 套内置 0 KB 音色 ID |
 | **L2 WebAssembly 壳** | [crates/midistage-wasm](./crates/midistage-wasm) | 单线程极简 `extern "C"` 裸 ABI（零 `wasm-bindgen`、零 `SharedArrayBuffer`） |
-| **L2 Tauri 2 插件** | [crates/tauri-plugin-midistage](./crates/tauri-plugin-midistage) | 原生 `cpal` 音频（设备回退 + 防切换竞态）+ `midir` 硬件/虚拟 MIDI 收发直通 |
+| **L2 Tauri 2 插件** | [crates/tauri-plugin-midistage](./crates/tauri-plugin-midistage) | 原生 `cpal` 音频（设备回退 + 防切换竞态）+ `midir` 硬件/虚拟 MIDI 双向收发直通 + `MidiStageExt` Rust 扩展 |
+| **L2 Windows WinMM 虚拟驱动** | [crates/midistage-winmm-drv](./crates/midistage-winmm-drv) | 纯 Rust 用户态双向 WinMM DLL（`midistage_winmm.dll`）与安装 CLI（`midistage-winmm-setup`），免 `loopMIDI`、免内核签名 |
 | **L3 TypeScript SDK** | [packages/midistage](./packages/midistage) | Subpath Exports（`.` / `./web` / `./tauri` / `./worklet` / `./wasm`）与 `SoundBankProvider` 协议 |
 | **L4 离线 SF2/SF3 裁片 CLI** | [crates/midistage-sf2-split](./crates/midistage-sf2-split) | 纯 Rust RIFF/SF2.01 离线按 `(bank, program)` 裁片工具，支持 `--sf3` Ogg Vorbis 压缩与 `manifest.json` 生成 |
 | **零依赖网页 Demo** | [examples/web-demo](./examples/web-demo) | 无构建器、无 COOP/COEP 响应头，执行 `pnpm run build && pnpm run demo` 即可浏览器实听 |
@@ -556,6 +581,9 @@ if (player.getCapabilities().midi.canCreateVirtualPorts) {
 ```bash
 # 编译 WASM + TypeScript SDK（含纯打包硬校验）
 pnpm run build
+
+# 编译 Windows 免 loopMIDI 用户态 WinMM 驱动 DLL + 注册 CLI
+cargo build --release -p midistage-winmm-drv
 
 # 启动零 COOP/COEP 本地浏览器试听页（http://127.0.0.1:4173）
 pnpm run demo

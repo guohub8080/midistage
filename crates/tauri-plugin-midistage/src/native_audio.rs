@@ -11,12 +11,22 @@ use midistage_core::{
     LoadSummary, MidiStageEngine, PlaybackScore, PlayheadSnapshot, RawMidiPacket,
     RegisteredSoundFontInfo, SampleZoneConfig, SlotMemoryStats,
 };
+use midistage_winmm::{WinmmDriverStatus, WinmmVirtualBridge};
 
 use crate::error::{
     CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiInputMessage,
     NativeMidiOutputPacket, NativeMidiPortInfo, NativeMidiStatus,
 };
 use crate::native_midi::{NativeMidiInputRouter, NativeMidiRouter};
+
+/// Metadata returned when creating an OS-level virtual MIDI input or output port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualMidiCreated {
+    pub name: String,
+    pub client_name: String,
+    pub transport: &'static str,
+    pub is_driver_registered: bool,
+}
 
 enum AudioCommand {
     LoadMidi {
@@ -141,6 +151,7 @@ enum AudioCommand {
         volume: f32,
     },
     SetEmitExternalMidi(bool),
+    SetLocalAudioMuted(bool),
     LiveMidi {
         status: u8,
         data1: u8,
@@ -170,12 +181,15 @@ pub struct NativeMidiStage {
     host_ctrl_tx: Sender<HostControl>,
     host_thread: Option<JoinHandle<()>>,
     midi_fanout_thread: Option<JoinHandle<()>>,
+    midi_fanout_tx: Option<Sender<Vec<RawMidiPacket>>>,
     snapshot: Arc<Mutex<PlayheadSnapshot>>,
     audio_status: Arc<Mutex<NativeAudioStatus>>,
     device_switch_gen: Arc<AtomicU64>,
     midi_router: Mutex<Option<NativeMidiRouter>>,
     midi_in_router: NativeMidiInputRouter,
     midi_out_ui_tx: Arc<Mutex<Option<Sender<Vec<NativeMidiOutputPacket>>>>>,
+    winmm_bridge: Arc<Mutex<Option<WinmmVirtualBridge>>>,
+    is_winmm_virtual_out_active: Arc<AtomicBool>,
     is_midi_out_port_selected: AtomicBool,
     is_observing_midi_out: AtomicBool,
 }
@@ -199,15 +213,28 @@ impl NativeMidiStage {
             Err(_) => (None, None),
         };
 
-        // Background non-blocking fanout thread: prioritizes hardware `midir` MIDI OUT and optionally
-        // mirrors outgoing batches to WebView UI observers (`onMidiOut`) without ever blocking `cpal`.
+        // Background non-blocking fanout thread: forwards outgoing MIDI batches to hardware `midir`,
+        // optional Windows user-mode WinMM virtual bridge, and WebView UI observers (`onMidiOut`).
         let (fanout_tx, fanout_rx) = bounded::<Vec<RawMidiPacket>>(64);
+        let fanout_tx_for_host = fanout_tx.clone();
         let midi_out_ui_tx: Arc<Mutex<Option<Sender<Vec<NativeMidiOutputPacket>>>>> =
             Arc::new(Mutex::new(None));
+        let winmm_bridge: Arc<Mutex<Option<WinmmVirtualBridge>>> = Arc::new(Mutex::new(None));
+        let is_winmm_virtual_out_active = Arc::new(AtomicBool::new(false));
         let ui_tx_for_fanout = Arc::clone(&midi_out_ui_tx);
+        let winmm_for_fanout = Arc::clone(&winmm_bridge);
+        let winmm_out_flag_for_fanout = Arc::clone(&is_winmm_virtual_out_active);
         let midi_fanout_thread = thread::Builder::new()
             .name("midistage-midi-out-fanout".to_owned())
-            .spawn(move || midi_out_fanout_loop(fanout_rx, hw_midi_tx, ui_tx_for_fanout))
+            .spawn(move || {
+                midi_out_fanout_loop(
+                    fanout_rx,
+                    hw_midi_tx,
+                    winmm_for_fanout,
+                    winmm_out_flag_for_fanout,
+                    ui_tx_for_fanout,
+                );
+            })
             .map_err(|err| NativeError::Midi(err.to_string()))?;
 
         let device_switch_gen = Arc::new(AtomicU64::new(0));
@@ -222,7 +249,7 @@ impl NativeMidiStage {
                     host_ctrl_rx,
                     init_tx,
                     snapshot_for_thread,
-                    Some(fanout_tx),
+                    Some(fanout_tx_for_host),
                     gen_for_thread,
                 );
             })
@@ -235,12 +262,15 @@ impl NativeMidiStage {
             host_ctrl_tx,
             host_thread: Some(host_thread),
             midi_fanout_thread: Some(midi_fanout_thread),
+            midi_fanout_tx: Some(fanout_tx),
             snapshot,
             audio_status: Arc::new(Mutex::new(status)),
             device_switch_gen,
             midi_router: Mutex::new(midi_router),
             midi_in_router: NativeMidiInputRouter::new(),
             midi_out_ui_tx,
+            winmm_bridge,
+            is_winmm_virtual_out_active,
             is_midi_out_port_selected: AtomicBool::new(false),
             is_observing_midi_out: AtomicBool::new(false),
         })
@@ -248,10 +278,29 @@ impl NativeMidiStage {
 
     fn sync_emit_external_midi(&self) {
         let should_emit = self.is_midi_out_port_selected.load(Ordering::Relaxed)
+            || self.is_winmm_virtual_out_active.load(Ordering::Relaxed)
             || self.is_observing_midi_out.load(Ordering::Relaxed);
         let _ = self
             .audio_cmd_tx
             .send(AudioCommand::SetEmitExternalMidi(should_emit));
+    }
+
+    #[cfg(windows)]
+    fn ensure_winmm_bridge_started(&self) -> Result<(), NativeError> {
+        let mut guard = self
+            .winmm_bridge
+            .lock()
+            .map_err(|_| NativeError::Midi("WinMM virtual bridge lock poisoned".to_owned()))?;
+        if guard.is_none() {
+            let bridge = WinmmVirtualBridge::start(None).map_err(NativeError::Midi)?;
+            *guard = Some(bridge);
+        }
+        Ok(())
+    }
+
+    /// Queries the status of the pure-Rust Windows user-mode WinMM virtual MIDI DLL (`Drivers32`).
+    pub fn winmm_driver_status(&self) -> WinmmDriverStatus {
+        midistage_winmm::query_driver_status()
     }
 
     pub fn audio_status(&self) -> NativeAudioStatus {
@@ -326,6 +375,10 @@ impl NativeMidiStage {
         display_name: Option<String>,
         client_name: Option<String>,
     ) -> Result<Option<String>, NativeError> {
+        if port_index.is_none() {
+            self.is_winmm_virtual_out_active
+                .store(false, Ordering::Relaxed);
+        }
         let selected = {
             let guard = self
                 .midi_router
@@ -342,25 +395,89 @@ impl NativeMidiStage {
         Ok(selected)
     }
 
+    /// Creates a virtual MIDI output port with a user-chosen display name (e.g. `"museason"`).
+    /// - macOS / Linux / iOS: native CoreMIDI / ALSA / JACK via `midir::os::unix::VirtualOutput`.
+    /// - Windows: pure-Rust user-mode WinMM Named Pipe bridge (`midistage_winmm.dll`, zero `loopMIDI`).
     pub fn create_virtual_midi_output(
         &self,
         port_name: Option<&str>,
         client_name: Option<&str>,
-    ) -> Result<String, NativeError> {
-        let created_name = {
-            let guard = self
-                .midi_router
-                .lock()
-                .map_err(|_| NativeError::Midi("MIDI router lock poisoned".to_owned()))?;
-            match guard.as_ref() {
-                Some(router) => router.create_virtual_port(port_name, client_name)?,
-                None => return Err(NativeError::Midi("native MIDI router unavailable".to_owned())),
-            }
+    ) -> Result<VirtualMidiCreated, NativeError> {
+        #[cfg(windows)]
+        {
+            let clean_name = midistage_winmm::sanitize_winmm_port_name(port_name)
+                .map_err(NativeError::Midi)?;
+            let _ = midistage_winmm::set_configured_port_name(&clean_name);
+            let resolved_client = client_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| clean_name.clone());
+            self.ensure_winmm_bridge_started()?;
+            self.is_winmm_virtual_out_active
+                .store(true, Ordering::Relaxed);
+            self.sync_emit_external_midi();
+            let status = midistage_winmm::query_driver_status();
+            Ok(VirtualMidiCreated {
+                name: clean_name,
+                client_name: resolved_client,
+                transport: "winmm-user-drv",
+                is_driver_registered: status.is_registered,
+            })
+        }
+
+        #[cfg(not(windows))]
+        {
+            let created_name = {
+                let guard = self
+                    .midi_router
+                    .lock()
+                    .map_err(|_| NativeError::Midi("MIDI router lock poisoned".to_owned()))?;
+                match guard.as_ref() {
+                    Some(router) => router.create_virtual_port(port_name, client_name)?,
+                    None => {
+                        return Err(NativeError::Midi("native MIDI router unavailable".to_owned()))
+                    }
+                }
+            };
+            let resolved_client = client_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| created_name.clone());
+            self.is_midi_out_port_selected
+                .store(true, Ordering::Relaxed);
+            self.sync_emit_external_midi();
+            Ok(VirtualMidiCreated {
+                name: created_name,
+                client_name: resolved_client,
+                transport: "coremidi-alsa",
+                is_driver_registered: true,
+            })
+        }
+    }
+
+    /// Sends a real-time 2- or 3-byte MIDI message immediately to the active external/virtual MIDI
+    /// output port (hardware `midir` + Windows WinMM virtual bridge) and mirrors it to `onMidiOut`.
+    pub fn send_midi_out(&self, status: u8, data1: u8, data2: u8) -> Result<(), NativeError> {
+        let pkt = RawMidiPacket {
+            sample_offset: 0,
+            status,
+            data1: data1 & 0x7F,
+            data2: data2 & 0x7F,
         };
-        self.is_midi_out_port_selected
-            .store(true, Ordering::Relaxed);
-        self.sync_emit_external_midi();
-        Ok(created_name)
+        if let Some(ref tx) = self.midi_fanout_tx {
+            let _ = tx.try_send(vec![pkt]);
+        }
+        Ok(())
+    }
+
+    /// Mutes or unmutes local `cpal` synth output without pausing playback or external MIDI OUT
+    /// (prevents double-layered audio when sending MIDI to Cubase or an external hardware synth).
+    pub fn set_local_audio_muted(&self, is_muted: bool) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::SetLocalAudioMuted(is_muted))
+            .map_err(|_| NativeError::ChannelClosed)
     }
 
     /// Attaches or detaches a non-blocking observer channel for outgoing engine MIDI batches
@@ -410,19 +527,61 @@ impl NativeMidiStage {
         should_route_to_audio: bool,
         ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
     ) -> Result<Option<String>, NativeError> {
-        let tx = self.audio_cmd_tx.clone();
-        self.midi_in_router.select_input_port_named(
+        self.select_midi_input_port_full(
             port_index,
             display_name,
             client_name,
             should_route_to_audio,
+            false,
+            ui_event_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_midi_input_port_full(
+        &self,
+        port_index: Option<usize>,
+        display_name: Option<&str>,
+        client_name: Option<&str>,
+        should_route_to_audio: bool,
+        should_forward_to_midi_out: bool,
+        ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+    ) -> Result<Option<String>, NativeError> {
+        // Detach any active Windows WinMM virtual inbound callback first.
+        if let Ok(guard) = self.winmm_bridge.lock() {
+            if let Some(ref bridge) = *guard {
+                bridge.set_inbound_callback(None);
+            }
+        }
+        let tx = self.audio_cmd_tx.clone();
+        let thru_tx = if should_forward_to_midi_out {
+            self.midi_fanout_tx.clone()
+        } else {
+            None
+        };
+        let route_any = should_route_to_audio || should_forward_to_midi_out;
+        self.midi_in_router.select_input_port_named(
+            port_index,
+            display_name,
+            client_name,
+            route_any,
             move |status, data1, data2| {
                 // Direct hardware MIDI -> cpal audio thread with zero JS round-trip!
-                let _ = tx.try_send(AudioCommand::LiveMidi {
-                    status,
-                    data1,
-                    data2,
-                });
+                if should_route_to_audio {
+                    let _ = tx.try_send(AudioCommand::LiveMidi {
+                        status,
+                        data1,
+                        data2,
+                    });
+                }
+                if let Some(ref out_tx) = thru_tx {
+                    let _ = out_tx.try_send(vec![RawMidiPacket {
+                        sample_offset: 0,
+                        status,
+                        data1,
+                        data2,
+                    }]);
+                }
             },
             ui_event_tx,
         )
@@ -434,22 +593,132 @@ impl NativeMidiStage {
         client_name: Option<&str>,
         should_route_to_audio: bool,
         ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
-    ) -> Result<(String, String), NativeError> {
-        let tx = self.audio_cmd_tx.clone();
-        self.midi_in_router.create_virtual_input(
+    ) -> Result<VirtualMidiCreated, NativeError> {
+        self.create_virtual_midi_input_full(
             port_name,
             client_name,
             should_route_to_audio,
-            move |status, data1, data2| {
-                // Direct virtual MIDI IN -> cpal audio thread with zero JS round-trip!
-                let _ = tx.try_send(AudioCommand::LiveMidi {
-                    status,
-                    data1,
-                    data2,
-                });
-            },
+            false,
             ui_event_tx,
         )
+    }
+
+    /// Creates a virtual MIDI input port with a user-chosen display name (e.g. `"museason"`).
+    /// - macOS / Linux / iOS: native CoreMIDI / ALSA / JACK via `midir::os::unix::VirtualInput`.
+    /// - Windows: pure-Rust user-mode WinMM Named Pipe bridge (`midistage_winmm.dll`, zero `loopMIDI`).
+    pub fn create_virtual_midi_input_full(
+        &self,
+        port_name: Option<&str>,
+        client_name: Option<&str>,
+        should_route_to_audio: bool,
+        should_forward_to_midi_out: bool,
+        ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+    ) -> Result<VirtualMidiCreated, NativeError> {
+        #[cfg(windows)]
+        {
+            let clean_name = midistage_winmm::sanitize_winmm_port_name(port_name)
+                .map_err(NativeError::Midi)?;
+            let _ = midistage_winmm::set_configured_port_name(&clean_name);
+            let resolved_client = client_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| clean_name.clone());
+
+            // Disconnect any previous physical midir input connection cleanly.
+            let _ = self
+                .midi_in_router
+                .select_input_port(None, false, |_, _, _| {}, None);
+
+            self.ensure_winmm_bridge_started()?;
+
+            let audio_tx = self.audio_cmd_tx.clone();
+            let thru_tx = if should_forward_to_midi_out {
+                self.midi_fanout_tx.clone()
+            } else {
+                None
+            };
+            let origin = std::time::Instant::now();
+            let cb: midistage_winmm::InboundMidiCallback = Arc::new(move |status, data1, data2| {
+                if should_route_to_audio {
+                    let _ = audio_tx.try_send(AudioCommand::LiveMidi {
+                        status,
+                        data1,
+                        data2,
+                    });
+                }
+                if let Some(ref out_tx) = thru_tx {
+                    let _ = out_tx.try_send(vec![RawMidiPacket {
+                        sample_offset: 0,
+                        status,
+                        data1,
+                        data2,
+                    }]);
+                }
+                if let Some(ref ui_tx) = ui_event_tx {
+                    let _ = ui_tx.try_send(NativeMidiInputMessage {
+                        status,
+                        data1,
+                        data2,
+                        timestamp_micros: origin.elapsed().as_micros() as u64,
+                    });
+                }
+            });
+
+            if let Ok(guard) = self.winmm_bridge.lock() {
+                if let Some(ref bridge) = *guard {
+                    bridge.set_inbound_callback(Some(cb));
+                }
+            }
+
+            let status = midistage_winmm::query_driver_status();
+            Ok(VirtualMidiCreated {
+                name: clean_name,
+                client_name: resolved_client,
+                transport: "winmm-user-drv",
+                is_driver_registered: status.is_registered,
+            })
+        }
+
+        #[cfg(not(windows))]
+        {
+            let tx = self.audio_cmd_tx.clone();
+            let thru_tx = if should_forward_to_midi_out {
+                self.midi_fanout_tx.clone()
+            } else {
+                None
+            };
+            let route_any = should_route_to_audio || should_forward_to_midi_out;
+            let (resolved_port, resolved_client) = self.midi_in_router.create_virtual_input(
+                port_name,
+                client_name,
+                route_any,
+                move |status, data1, data2| {
+                    if should_route_to_audio {
+                        let _ = tx.try_send(AudioCommand::LiveMidi {
+                            status,
+                            data1,
+                            data2,
+                        });
+                    }
+                    if let Some(ref out_tx) = thru_tx {
+                        let _ = out_tx.try_send(vec![RawMidiPacket {
+                            sample_offset: 0,
+                            status,
+                            data1,
+                            data2,
+                        }]);
+                    }
+                },
+                ui_event_tx,
+            )?;
+            Ok(VirtualMidiCreated {
+                name: resolved_port,
+                client_name: resolved_client,
+                transport: "coremidi-alsa",
+                is_driver_registered: true,
+            })
+        }
     }
 
     pub fn send_live_midi(&self, status: u8, data1: u8, data2: u8) -> Result<(), NativeError> {
@@ -831,10 +1100,16 @@ impl Drop for NativeMidiStage {
         if let Ok(mut guard) = self.midi_out_ui_tx.lock() {
             *guard = None;
         }
+        self.is_winmm_virtual_out_active
+            .store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.winmm_bridge.lock() {
+            *guard = None;
+        }
         let _ = self.host_ctrl_tx.send(HostControl::Shutdown);
         if let Some(handle) = self.host_thread.take() {
             let _ = handle.join();
         }
+        self.midi_fanout_tx = None;
         if let Some(handle) = self.midi_fanout_thread.take() {
             let _ = handle.join();
         }
@@ -844,13 +1119,27 @@ impl Drop for NativeMidiStage {
 fn midi_out_fanout_loop(
     fanout_rx: Receiver<Vec<RawMidiPacket>>,
     hw_midi_tx: Option<Sender<Vec<RawMidiPacket>>>,
+    winmm_bridge: Arc<Mutex<Option<WinmmVirtualBridge>>>,
+    is_winmm_virtual_out_active: Arc<AtomicBool>,
     ui_observer_tx: Arc<Mutex<Option<Sender<Vec<NativeMidiOutputPacket>>>>>,
 ) {
     while let Ok(packets) = fanout_rx.recv() {
         if packets.is_empty() {
             continue;
         }
-        // Snapshot optional UI observer first (cheap Arc/Sender clone) only if active.
+        // 1. Broadcast to connected Windows user-mode WinMM external DAWs (Cubase, etc.) if active.
+        if is_winmm_virtual_out_active.load(Ordering::Relaxed) {
+            if let Ok(guard) = winmm_bridge.lock() {
+                if let Some(ref bridge) = *guard {
+                    let wire: Vec<(u8, u8, u8)> = packets
+                        .iter()
+                        .map(|p| (p.status, p.data1, p.data2))
+                        .collect();
+                    bridge.send_batch(&wire);
+                }
+            }
+        }
+        // 2. Mirror to WebView UI observers (`onMidiOut`) without blocking audio.
         let maybe_ui_tx = ui_observer_tx.lock().ok().and_then(|guard| guard.clone());
         if let Some(ui_tx) = maybe_ui_tx {
             let ui_packets: Vec<NativeMidiOutputPacket> = packets
@@ -864,6 +1153,7 @@ fn midi_out_fanout_loop(
                 .collect();
             let _ = ui_tx.try_send(ui_packets);
         }
+        // 3. Forward to physical / Unix virtual `midir::MidiOutput`.
         if let Some(ref hw_tx) = hw_midi_tx {
             let _ = hw_tx.try_send(packets);
         }
@@ -1340,6 +1630,9 @@ fn process_audio_block(
             AudioCommand::SetEmitExternalMidi(enabled) => {
                 engine.set_emit_external_midi(enabled);
             }
+            AudioCommand::SetLocalAudioMuted(is_muted) => {
+                engine.set_local_audio_muted(is_muted);
+            }
             AudioCommand::LiveMidi {
                 status,
                 data1,
@@ -1397,8 +1690,10 @@ mod tests {
         let ui_slot = Arc::new(Mutex::new(Some(ui_tx)));
         let ui_slot_clone = Arc::clone(&ui_slot);
 
+        let winmm_slot: Arc<Mutex<Option<WinmmVirtualBridge>>> = Arc::new(Mutex::new(None));
+        let winmm_flag = Arc::new(AtomicBool::new(false));
         let handle = thread::spawn(move || {
-            midi_out_fanout_loop(fanout_rx, Some(hw_tx), ui_slot_clone);
+            midi_out_fanout_loop(fanout_rx, Some(hw_tx), winmm_slot, winmm_flag, ui_slot_clone);
         });
 
         let batch = vec![

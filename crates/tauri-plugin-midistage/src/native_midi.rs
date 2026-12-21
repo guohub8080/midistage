@@ -30,7 +30,8 @@ const DEFAULT_MIDI_OUT_PORT: &str = "midistage-out";
 const DEFAULT_MIDI_IN_CLIENT: &str = "midistage-in";
 const DEFAULT_MIDI_IN_PORT: &str = "midistage-in";
 
-pub const CAN_CREATE_VIRTUAL_MIDI_PORTS: bool = cfg!(all(unix, not(target_os = "android")));
+pub const CAN_CREATE_VIRTUAL_MIDI_PORTS: bool =
+    cfg!(any(all(unix, not(target_os = "android")), windows));
 
 pub(crate) fn sanitize_midi_display_name(
     raw: Option<&str>,
@@ -147,6 +148,17 @@ impl NativeMidiRouter {
         if !packets.is_empty() {
             let _ = self.cmd_tx.try_send(MidiWorkerCommand::SendBatch(packets));
         }
+    }
+
+    pub fn try_send_single(&self, status: u8, data1: u8, data2: u8) {
+        let _ = self
+            .cmd_tx
+            .try_send(MidiWorkerCommand::SendBatch(vec![RawMidiPacket {
+                sample_offset: 0,
+                status,
+                data1,
+                data2,
+            }]));
     }
 
     pub fn list_ports(&self) -> Result<Vec<NativeMidiPortInfo>, NativeError> {
@@ -668,11 +680,10 @@ mod tests {
 
         #[cfg(not(all(unix, not(target_os = "android"))))]
         {
-            const _: () = assert!(!CAN_CREATE_VIRTUAL_MIDI_PORTS);
             let router = NativeMidiInputRouter::new();
             let err = router
                 .create_virtual_input(Some("My Virtual Piano"), None, false, |_, _, _| {}, None)
-                .expect_err("Windows WinMM should honestly report unsupported virtual port creation");
+                .expect_err("midir itself does not implement Unix virtual input on Windows");
             assert!(err.to_string().contains("virtual_midi_unsupported_on_platform"));
         }
     }

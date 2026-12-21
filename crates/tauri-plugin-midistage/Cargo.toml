@@ -19,6 +19,7 @@ tauri-plugin = { version = "2", features = ["build"] }
 
 [dependencies]
 midistage-core = { path = "../midistage-core" }
+midistage-winmm-drv = { path = "../midistage-winmm-drv" }
 cpal.workspace = true
 midir.workspace = true
 crossbeam-channel.workspace = true

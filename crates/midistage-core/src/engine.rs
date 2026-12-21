@@ -68,6 +68,10 @@ pub struct MidiStageEngine {
     // External MIDI packet outbox populated per render call
     emit_external_midi: bool,
     midi_outbox: Vec<RawMidiPacket>,
+
+    // Optional local synthesizer mute (keeps timeline, playhead, and MIDI OUT running cleanly
+    // when driving an external DAW/hardware synth so there is zero double-layered audio).
+    is_local_audio_muted: bool,
 }
 
 impl MidiStageEngine {
@@ -106,6 +110,7 @@ impl MidiStageEngine {
             fade_out_total: fade_samples,
             emit_external_midi: false,
             midi_outbox: Vec::with_capacity(64),
+            is_local_audio_muted: false,
         })
     }
 
@@ -319,6 +324,22 @@ impl MidiStageEngine {
         if !enabled {
             self.midi_outbox.clear();
         }
+    }
+
+    /// Mutes or unmutes local audio synthesis output without pausing timeline scheduling,
+    /// playhead snapshots, or external MIDI OUT emission (ideal when driving Cubase or
+    /// an external hardware synthesizer without double-layered audio).
+    pub fn set_local_audio_muted(&mut self, is_muted: bool) {
+        if self.is_local_audio_muted != is_muted {
+            self.is_local_audio_muted = is_muted;
+            if is_muted {
+                self.synth.all_notes_off(false);
+            }
+        }
+    }
+
+    pub fn is_local_audio_muted(&self) -> bool {
+        self.is_local_audio_muted
     }
 
     pub fn drain_external_midi(&mut self) -> Vec<RawMidiPacket> {
@@ -582,6 +603,12 @@ impl MidiStageEngine {
             offset += chunk;
         }
 
+        if self.is_local_audio_muted {
+            left[..total_frames].fill(0.0);
+            right[..total_frames].fill(0.0);
+            return;
+        }
+
         // Apply short linear anti-click fade if triggered by Stop or Seek.
         if self.fade_out_remaining > 0 {
             let total_f = self.fade_out_total.max(1) as f32;
@@ -600,7 +627,12 @@ impl MidiStageEngine {
     fn render_chunk(&mut self, left: &mut [f32], right: &mut [f32], base_sample_offset: u32) {
         let frames = left.len();
         if !self.is_playing {
-            self.synth.render(left, right);
+            if self.is_local_audio_muted {
+                left.fill(0.0);
+                right.fill(0.0);
+            } else {
+                self.synth.render(left, right);
+            }
             return;
         }
 
@@ -611,7 +643,12 @@ impl MidiStageEngine {
             loop_guard += 1;
             let remaining = frames - rendered;
             if !self.is_playing {
-                self.synth.render(&mut left[rendered..], &mut right[rendered..]);
+                if self.is_local_audio_muted {
+                    left[rendered..].fill(0.0);
+                    right[rendered..].fill(0.0);
+                } else {
+                    self.synth.render(&mut left[rendered..], &mut right[rendered..]);
+                }
                 break;
             }
 
@@ -731,15 +768,24 @@ impl MidiStageEngine {
                 .clamp(0.0, frames as f64) as usize;
 
             if target_frame > local_frame {
-                self.synth
-                    .render(&mut left[local_frame..target_frame], &mut right[local_frame..target_frame]);
+                if self.is_local_audio_muted {
+                    left[local_frame..target_frame].fill(0.0);
+                    right[local_frame..target_frame].fill(0.0);
+                } else {
+                    self.synth.render(
+                        &mut left[local_frame..target_frame],
+                        &mut right[local_frame..target_frame],
+                    );
+                }
                 local_frame = target_frame;
             }
 
             // Fire metronome beats due at or before action_tick.
             while let Some(beat) = self.metronome_scratch.get(metro_idx).copied() {
                 if (beat.tick as f64) <= action_tick {
-                    self.synth.trigger_metronome(beat.accent, self.metronome_volume);
+                    if !self.is_local_audio_muted {
+                        self.synth.trigger_metronome(beat.accent, self.metronome_volume);
+                    }
                     metro_idx += 1;
                 } else {
                     break;
@@ -759,8 +805,13 @@ impl MidiStageEngine {
         }
 
         if local_frame < frames {
-            self.synth
-                .render(&mut left[local_frame..frames], &mut right[local_frame..frames]);
+            if self.is_local_audio_muted {
+                left[local_frame..frames].fill(0.0);
+                right[local_frame..frames].fill(0.0);
+            } else {
+                self.synth
+                    .render(&mut left[local_frame..frames], &mut right[local_frame..frames]);
+            }
         }
     }
 
@@ -818,14 +869,16 @@ impl MidiStageEngine {
                     .get(event.track_index)
                     .and_then(|t| t.sound_font_id.as_deref())
                     .map(str::to_owned);
-                self.synth.note_on_named(
-                    track_sf_id.as_deref(),
-                    ch,
-                    bank,
-                    program,
-                    sounded_pitch,
-                    *velocity,
-                );
+                if !self.is_local_audio_muted {
+                    self.synth.note_on_named(
+                        track_sf_id.as_deref(),
+                        ch,
+                        bank,
+                        program,
+                        sounded_pitch,
+                        *velocity,
+                    );
+                }
                 self.push_external_midi(sample_offset, 0x90 | ch, sounded_pitch, *velocity);
 
                 if let Some(m_id) = measure_id {
@@ -1390,5 +1443,63 @@ mod tests {
         engine_b.render_stereo(&mut l, &mut r);
         let peak = l.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
         assert!(peak > 0.05);
+    }
+
+    #[test]
+    fn local_audio_mute_silences_pcm_while_preserving_midi_out_and_playhead() {
+        let mut engine = MidiStageEngine::new(48_000).expect("create engine");
+        engine
+            .load_score(&PlaybackScore {
+                ppqn: 480,
+                default_sound_font_id: None,
+                time_signatures: vec![],
+                tempo_events: vec![],
+                tracks: vec![ScoreTrack {
+                    id: "t0".to_owned(),
+                    name: "Lead".to_owned(),
+                    default_channel: 0,
+                    default_bank: 0,
+                    default_program: 0,
+                    sound_font_id: Some("midistage/piano-physical-grand".to_owned()),
+                    notes: vec![ScoreNote {
+                        start_tick: 0,
+                        duration_ticks: 480,
+                        pitch: 60,
+                        velocity: 105,
+                        channel: Some(0),
+                        note_id: Some("n1".to_owned()),
+                        measure_id: None,
+                    }],
+                    controls: vec![],
+                }],
+            })
+            .expect("load score");
+        engine.set_emit_external_midi(true);
+        engine.set_local_audio_muted(true);
+        assert!(engine.is_local_audio_muted());
+
+        engine.play();
+        let mut l = vec![1.0_f32; 256];
+        let mut r = vec![1.0_f32; 256];
+        engine.render_stereo(&mut l, &mut r);
+
+        // Local audio must be pure silence (zero double-sound when driving Cubase/external synth)
+        let peak = l
+            .iter()
+            .chain(r.iter())
+            .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        assert_eq!(peak, 0.0);
+
+        // External MIDI OUT and playhead must still advance normally!
+        let packets = engine.drain_external_midi();
+        assert!(packets.iter().any(|p| p.status == 0x90 && p.data1 == 60));
+        assert!(engine.playhead_snapshot().seconds > 0.0);
+
+        // Unmuting restores audio immediately
+        engine.set_local_audio_muted(false);
+        engine.seek_tick(0);
+        engine.render_stereo(&mut l, &mut r);
+        let unmuted_peak = l.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        assert!(unmuted_peak > 0.01);
     }
 }

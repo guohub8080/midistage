@@ -45,6 +45,7 @@ import type {
   VirtualMidiOutputOptions,
   VirtualMidiPortInfo,
   WebMidiPermissionMode,
+  WinmmDriverStatus,
 } from "../types.js"
 import { WebMidiManager } from "../web/web-midi.js"
 
@@ -685,6 +686,37 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     }
   }
 
+  const sendMidiOut = async (message: LiveMidiMessage): Promise<void> => {
+    const cleanMsg = {
+      status: message.status & 0xff,
+      data1: message.data1 & 0x7f,
+      data2: message.data2 & 0x7f,
+    }
+    if (capabilities.midi.activeBackend === "tauri-native") {
+      await invoke<void>("plugin:midistage|send_midi_out", cleanMsg)
+      return
+    }
+    if (
+      capabilities.midi.activeBackend === "web-midi" &&
+      isNotNil(fallbackWebMidi) &&
+      fallbackWebMidi.hasSelectedPort()
+    ) {
+      fallbackWebMidi.sendPackets([cleanMsg])
+    }
+    if (midiOutputListeners.size > 0) {
+      const decoded = decodeMidiOutputMessage({
+        sampleOffset: 0,
+        status: cleanMsg.status,
+        data1: cleanMsg.data1,
+        data2: cleanMsg.data2,
+        timestampMs: Date.now(),
+      })
+      for (const listener of midiOutputListeners) {
+        listener(decoded)
+      }
+    }
+  }
+
   return {
     getCapabilities: () => ({
       audio: {
@@ -844,8 +876,12 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         isEnabled: metroOpts.isEnabled,
         volume: defaultTo(metroOpts.volume, 0.8),
       }),
+    setLocalAudioMuted: (isMuted: boolean) =>
+      invoke<void>("plugin:midistage|set_local_audio_muted", { isMuted }),
     getMidiPermissionState,
     requestMidiAccess,
+    getWinmmDriverStatus: () =>
+      invoke<WinmmDriverStatus>("plugin:midistage|get_winmm_driver_status"),
     listMidiPorts: async () => {
       if (capabilities.midi.activeBackend === "web-midi" && isNotNil(fallbackWebMidi)) {
         return fallbackWebMidi.listPorts()
@@ -913,6 +949,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       const displayName = inputOpts?.displayName
       const clientName = inputOpts?.clientName
       const shouldRouteToAudio = defaultTo(inputOpts?.shouldRouteToAudio, true)
+      const shouldForwardToMidiOut = defaultTo(inputOpts?.shouldForwardToMidiOut, false)
       if (capabilities.midi.activeBackend === "web-midi" && isNotNil(fallbackWebMidi)) {
         const isConnected = fallbackWebMidi.selectInputPort({
           portId,
@@ -920,6 +957,13 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
           onMessage: (message) => {
             if (shouldRouteToAudio) {
               void invoke<void>("plugin:midistage|send_live_midi", {
+                status: message.status,
+                data1: message.data1,
+                data2: message.data2,
+              }).catch(() => void 0)
+            }
+            if (shouldForwardToMidiOut) {
+              void sendMidiOut({
                 status: message.status,
                 data1: message.data1,
                 data2: message.data2,
@@ -944,6 +988,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
           displayName: void 0,
           clientName: void 0,
           shouldRouteToAudio,
+          shouldForwardToMidiOut: false,
         })
         return
       }
@@ -957,6 +1002,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         displayName,
         clientName,
         shouldRouteToAudio,
+        shouldForwardToMidiOut,
       })
       activeInputDisplayName = isNotNil(selectedName) ? selectedName : matched.name
     },
@@ -969,12 +1015,14 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         )
       }
       const shouldRouteToAudio = defaultTo(virtualOpts?.shouldRouteToAudio, true)
+      const shouldForwardToMidiOut = defaultTo(virtualOpts?.shouldForwardToMidiOut, false)
       const created = await invoke<VirtualMidiPortInfo>(
         "plugin:midistage|create_virtual_midi_input",
         {
           name: virtualOpts?.name,
           clientName: virtualOpts?.clientName,
           shouldRouteToAudio,
+          shouldForwardToMidiOut,
         },
       )
       activeInputDisplayName = created.name
@@ -987,6 +1035,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     onMidiIn: subscribeMidiInput,
     subscribeMidiOutput,
     onMidiOut: subscribeMidiOutput,
+    sendMidiOut,
     sendLiveMidi: (message: LiveMidiMessage) =>
       invoke<void>("plugin:midistage|send_live_midi", {
         status: message.status,
@@ -1025,6 +1074,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       await invoke<string | null>("plugin:midistage|select_midi_input_port", {
         portIndex: void 0,
         shouldRouteToAudio: false,
+        shouldForwardToMidiOut: false,
       }).catch(() => void 0)
       await invoke<void>("plugin:midistage|stop").catch(() => void 0)
     },

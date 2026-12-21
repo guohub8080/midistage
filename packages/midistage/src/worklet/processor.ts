@@ -118,6 +118,7 @@ interface MidiStageWasmExports {
   ms_set_track_solo: (handle: number, trackIndex: number, isSolo: number) => number
   ms_set_metronome: (handle: number, isEnabled: number, volume: number) => number
   ms_set_emit_external_midi: (handle: number, isEnabled: number) => number
+  ms_set_local_audio_muted: (handle: number, isMuted: number) => number
   ms_render: (handle: number, frames: number) => number
   ms_snapshot_playhead_json: (handle: number) => number
 }
@@ -689,6 +690,11 @@ class MidiStageWorkletProcessor extends BaseWorkletProcessor {
       case "set-emit-external-midi": {
         const payload = msg.payload as { isEnabled: boolean }
         this.#assertRc(wasm.ms_set_emit_external_midi(this.#handle, payload.isEnabled ? 1 : 0))
+        return void 0
+      }
+      case "set-local-audio-muted": {
+        const payload = msg.payload as { isMuted: boolean }
+        this.#assertRc(wasm.ms_set_local_audio_muted(this.#handle, payload.isMuted ? 1 : 0))
         return void 0
       }
       case "get-playhead": {

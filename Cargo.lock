@@ -1658,6 +1658,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midistage-winmm-drv"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "midly"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2859,6 +2866,7 @@ dependencies = [
  "crossbeam-channel",
  "midir",
  "midistage-core",
+ "midistage-winmm-drv",
  "serde",
  "serde_json",
  "tauri",

@@ -508,10 +508,24 @@ export interface CapabilityChannelReport<TBackend extends string> {
 export interface MidiCapabilityReport extends CapabilityChannelReport<MidiBackendKind> {
   /**
    * `true` when the active native OS MIDI backend supports creating app-owned virtual MIDI ports
-   * with custom display names (`createVirtualMidiInput` / `createVirtualMidiOutput`, i.e. macOS, Linux, iOS).
-   * `false` on Windows WinMM and browser Web MIDI.
+   * with custom display names (`createVirtualMidiInput` / `createVirtualMidiOutput`, i.e. macOS,
+   * Linux, iOS via CoreMIDI/ALSA, and Windows via the bundled pure-Rust WinMM user-mode driver).
+   * `false` on browser Web MIDI.
    */
   canCreateVirtualPorts?: boolean
+}
+
+export interface WinmmDriverStatus {
+  /** `true` on Windows desktop, `false` on macOS/Linux/mobile/Web. */
+  isSupportedOs: boolean
+  /** `true` when `midistage_winmm.dll` is registered in `HKLM\\...\\Drivers32\\midi1..midi9`. */
+  isRegistered: boolean
+  /** Occupied `Drivers32` slot (e.g. `"midi1"`) when registered. */
+  registrySlot?: string | null
+  /** Full path to the registered `midistage_winmm.dll` when registered. */
+  dllPath?: string | null
+  /** Current virtual MIDI display name shown in external Windows DAWs (e.g. `"museason"`). */
+  portName: string
 }
 
 export interface CapabilityReport {
@@ -581,12 +595,18 @@ export interface SelectMidiInputOptions {
    * In Tauri 2, routing happens directly inside Rust (`midir` -> `cpal`) with zero JS round-trip.
    */
   shouldRouteToAudio?: boolean
+  /**
+   * Optional real-time MIDI Thru: forward incoming MIDI messages directly to the active external or
+   * virtual MIDI output port (default `false`). In Tauri 2 this happens natively in Rust with zero JS hop.
+   */
+  shouldForwardToMidiOut?: boolean
 }
 
 export interface VirtualMidiInputOptions {
   /**
    * User-chosen display name exposed to other apps/DAWs in the OS MIDI device list
-   * (default `"MidiStage In"`). Supported on macOS, Linux, and iOS via Tauri native `midir`.
+   * (default `"MidiStage In"`). Supported on macOS, Linux, iOS (CoreMIDI/ALSA) and Windows
+   * (pure-Rust user-mode WinMM driver `midistage_winmm.dll`, zero `loopMIDI`).
    */
   name?: string
   /** Optional OS MIDI client name (CoreMIDI/ALSA/JACK); defaults to `name`. */
@@ -596,12 +616,18 @@ export interface VirtualMidiInputOptions {
    * synthesis with zero JS round-trip (default `true`).
    */
   shouldRouteToAudio?: boolean
+  /**
+   * Optional real-time MIDI Thru: forward incoming virtual MIDI messages directly to the active
+   * external/virtual MIDI output port (default `false`).
+   */
+  shouldForwardToMidiOut?: boolean
 }
 
 export interface VirtualMidiOutputOptions {
   /**
    * User-chosen display name exposed to other apps/DAWs in the OS MIDI device list
-   * (default `"MidiStage Out"`). Supported on macOS, Linux, and iOS via Tauri native `midir`.
+   * (default `"MidiStage Out"`). Supported on macOS, Linux, iOS (CoreMIDI/ALSA) and Windows
+   * (pure-Rust user-mode WinMM driver `midistage_winmm.dll`, zero `loopMIDI`).
    */
   name?: string
   /** Optional OS MIDI client name (CoreMIDI/ALSA/JACK); defaults to `name`. */
@@ -613,6 +639,14 @@ export interface VirtualMidiPortInfo {
   clientName: string
   direction: "input" | "output"
   isVirtual: true
+  /** Native transport backing this virtual port (`"coremidi-alsa"` on Unix/Apple, `"winmm-user-drv"` on Windows). */
+  transport?: "coremidi-alsa" | "winmm-user-drv"
+  /**
+   * On Windows (`"winmm-user-drv"`), indicates whether `midistage_winmm.dll` is currently registered
+   * in `HKLM\\...\\Drivers32` so external DAWs (Cubase, Ableton, etc.) can see the port.
+   * Always `true` on `"coremidi-alsa"`.
+   */
+  isDriverRegistered?: boolean
 }
 
 export interface LiveMidiMessage {
@@ -776,8 +810,15 @@ export interface PlayerClient {
   setTrackMute: (options: TrackMuteOptions) => Promise<void>
   setTrackSolo: (options: TrackSoloOptions) => Promise<void>
   setMetronome: (options: MetronomeOptions) => Promise<void>
+  /**
+   * Mutes or unmutes local synth audio output without stopping timeline playback or external MIDI OUT.
+   * Ideal when sending MIDI to an external DAW (Cubase/Logic) or hardware digital piano to avoid double audio.
+   */
+  setLocalAudioMuted: (isMuted: boolean) => Promise<void>
   getMidiPermissionState: () => Promise<MidiPermissionState>
   requestMidiAccess: () => Promise<MidiPermissionResult>
+  /** Inspects Windows user-mode WinMM virtual MIDI driver (`midistage_winmm.dll`) registration status. */
+  getWinmmDriverStatus: () => Promise<WinmmDriverStatus>
   listMidiPorts: () => Promise<MidiOutputPortInfo[]>
   selectMidiPort: (target?: string | SelectMidiOutputOptions) => Promise<void>
   createVirtualMidiOutput: (options?: VirtualMidiOutputOptions) => Promise<VirtualMidiPortInfo>
@@ -790,6 +831,8 @@ export interface PlayerClient {
   subscribeMidiOutput: (listener: MidiOutputListener) => () => void
   /** Ergonomic shortcut for `subscribeMidiOutput`: observes outgoing playback MIDI events (decoded, non-blocking). */
   onMidiOut: (listener: MidiOutputListener) => () => void
+  /** Sends a live MIDI message directly to the active external or virtual MIDI OUT port (and mirrors to `onMidiOut`). */
+  sendMidiOut: (message: LiveMidiMessage) => Promise<void>
   sendLiveMidi: (message: LiveMidiMessage) => Promise<void>
   setLiveSoundFont: (options: LiveSoundFontBindingOptions) => Promise<void>
   getPlayhead: () => Promise<PlayheadSnapshot>

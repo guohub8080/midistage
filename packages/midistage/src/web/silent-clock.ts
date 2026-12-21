@@ -359,6 +359,11 @@ export class SilentClockBackend {
     // No audio output in silent clock mode.
   }
 
+  async setLocalAudioMuted(isMuted: boolean): Promise<void> {
+    // No audio output in silent clock mode.
+    void isMuted
+  }
+
   async getPlayhead(): Promise<PlayheadSnapshot> {
     this.#advanceClock()
     return this.#snapshot()

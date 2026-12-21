@@ -19,9 +19,14 @@ use crate::error::{
     NativeMidiPortInfo, NativeMidiStatus,
 };
 use crate::native_audio::NativeMidiStage;
+use midistage_winmm::WinmmDriverStatus;
 
 const META_HEADER: &str = "x-midistage-meta";
 
+/// Public Rust state handle managed by `tauri-plugin-midistage`.
+///
+/// Host apps (such as `museason`) can access the exact same `NativeMidiStage` instance and shared
+/// `expub-soundfont` registry directly from Rust via `use tauri_plugin_midistage::MidiStageExt; app.midistage()`.
 pub struct PluginState {
     runtime: Mutex<Option<NativeMidiStage>>,
 }
@@ -33,7 +38,7 @@ impl PluginState {
         }
     }
 
-    fn ensure_started(
+    pub fn ensure_started(
         &self,
         preferred_device: Option<String>,
     ) -> Result<NativeAudioStatus, NativeError> {
@@ -50,7 +55,7 @@ impl PluginState {
         Ok(status)
     }
 
-    fn with_stage<T, F>(&self, f: F) -> Result<T, NativeError>
+    pub fn with_stage<T, F>(&self, f: F) -> Result<T, NativeError>
     where
         F: FnOnce(&NativeMidiStage) -> Result<T, NativeError>,
     {
@@ -62,6 +67,17 @@ impl PluginState {
             NativeError::Audio("midistage audio not initialized; call init_audio first".to_owned())
         })?;
         f(stage)
+    }
+}
+
+/// Extension trait exposing `app.midistage()` to host Tauri 2 Rust code (`src-tauri/src/lib.rs`).
+pub trait MidiStageExt<R: Runtime> {
+    fn midistage(&self) -> State<'_, PluginState>;
+}
+
+impl<R: Runtime, T: Manager<R>> MidiStageExt<R> for T {
+    fn midistage(&self) -> State<'_, PluginState> {
+        self.state::<PluginState>()
     }
 }
 
@@ -508,6 +524,8 @@ struct VirtualMidiPortResponse {
     client_name: String,
     direction: &'static str,
     is_virtual: bool,
+    transport: &'static str,
+    is_driver_registered: bool,
 }
 
 #[tauri::command]
@@ -516,21 +534,40 @@ fn create_virtual_midi_output(
     name: Option<String>,
     client_name: Option<String>,
 ) -> Result<VirtualMidiPortResponse, NativeError> {
-    let created_name = state.with_stage(|stage| {
+    let created = state.with_stage(|stage| {
         stage.create_virtual_midi_output(name.as_deref(), client_name.as_deref())
     })?;
-    let resolved_client = client_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| created_name.clone());
     Ok(VirtualMidiPortResponse {
-        name: created_name,
-        client_name: resolved_client,
+        name: created.name,
+        client_name: created.client_name,
         direction: "output",
         is_virtual: true,
+        transport: created.transport,
+        is_driver_registered: created.is_driver_registered,
     })
+}
+
+#[tauri::command]
+fn send_midi_out(
+    state: State<'_, PluginState>,
+    status: u8,
+    data1: u8,
+    data2: u8,
+) -> Result<(), NativeError> {
+    state.with_stage(|stage| stage.send_midi_out(status, data1, data2))
+}
+
+#[tauri::command]
+fn set_local_audio_muted(
+    state: State<'_, PluginState>,
+    is_muted: bool,
+) -> Result<(), NativeError> {
+    state.with_stage(|stage| stage.set_local_audio_muted(is_muted))
+}
+
+#[tauri::command]
+fn get_winmm_driver_status(state: State<'_, PluginState>) -> Result<WinmmDriverStatus, NativeError> {
+    state.with_stage(|stage| Ok(stage.winmm_driver_status()))
 }
 
 #[tauri::command]
@@ -1043,8 +1080,10 @@ fn select_midi_input_port<R: Runtime>(
     display_name: Option<String>,
     client_name: Option<String>,
     should_route_to_audio: Option<bool>,
+    should_forward_to_midi_out: Option<bool>,
 ) -> Result<Option<String>, NativeError> {
     let route_audio = should_route_to_audio.unwrap_or(true);
+    let forward_midi_out = should_forward_to_midi_out.unwrap_or(false);
     let ui_tx = if port_index.is_some() {
         let (tx, rx) = crossbeam_channel::bounded::<NativeMidiInputMessage>(256);
         let app_clone = app.clone();
@@ -1060,11 +1099,12 @@ fn select_midi_input_port<R: Runtime>(
         None
     };
     state.with_stage(|stage| {
-        stage.select_midi_input_port_named(
+        stage.select_midi_input_port_full(
             port_index,
             display_name.as_deref(),
             client_name.as_deref(),
             route_audio,
+            forward_midi_out,
             ui_tx,
         )
     })
@@ -1077,8 +1117,10 @@ fn create_virtual_midi_input<R: Runtime>(
     name: Option<String>,
     client_name: Option<String>,
     should_route_to_audio: Option<bool>,
+    should_forward_to_midi_out: Option<bool>,
 ) -> Result<VirtualMidiPortResponse, NativeError> {
     let route_audio = should_route_to_audio.unwrap_or(true);
+    let forward_midi_out = should_forward_to_midi_out.unwrap_or(false);
     let ui_tx = if crate::native_midi::CAN_CREATE_VIRTUAL_MIDI_PORTS {
         let (tx, rx) = crossbeam_channel::bounded::<NativeMidiInputMessage>(256);
         let app_clone = app.clone();
@@ -1093,19 +1135,22 @@ fn create_virtual_midi_input<R: Runtime>(
     } else {
         None
     };
-    let (resolved_port, resolved_client) = state.with_stage(|stage| {
-        stage.create_virtual_midi_input(
+    let created = state.with_stage(|stage| {
+        stage.create_virtual_midi_input_full(
             name.as_deref(),
             client_name.as_deref(),
             route_audio,
+            forward_midi_out,
             ui_tx,
         )
     })?;
     Ok(VirtualMidiPortResponse {
-        name: resolved_port,
-        client_name: resolved_client,
+        name: created.name,
+        client_name: created.client_name,
         direction: "input",
         is_virtual: true,
+        transport: created.transport,
+        is_driver_registered: created.is_driver_registered,
     })
 }
 
@@ -1165,6 +1210,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             list_midi_ports,
             select_midi_port,
             create_virtual_midi_output,
+            send_midi_out,
+            set_local_audio_muted,
+            get_winmm_driver_status,
             list_midi_input_ports,
             select_midi_input_port,
             create_virtual_midi_input,

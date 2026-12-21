@@ -1688,6 +1688,170 @@ describe("midistage runtime and capability fallback", () => {
     await player.dispose()
   })
 
+  it("supports bidirectional sendMidiOut, setLocalAudioMuted, MIDI Thru, and Windows WinMM driver diagnostics", async () => {
+    // 1. Tauri native: bidirectional virtual MIDI + sendMidiOut + setLocalAudioMuted + getWinmmDriverStatus
+    const tauriCalls: Array<{ cmd: string; args: unknown }> = []
+    // eslint-disable-next-line max-params -- Tauri 2 invoke(cmd, args) runtime mock
+    const mockTauriInvoke = (async (cmd: string, args?: unknown) => {
+      tauriCalls.push({ cmd, args })
+      if (cmd === "plugin:midistage|init_audio") {
+        return { isReady: true, sampleRate: 48_000, attempts: [{ backend: "cpal", isOk: true }] }
+      }
+      if (cmd === "plugin:midistage|init_midi") {
+        return {
+          isReady: true,
+          ports: [],
+          canCreateVirtualPorts: true,
+          attempts: [{ backend: "tauri-native-midir", isOk: true }],
+        }
+      }
+      if (cmd === "plugin:midistage|get_winmm_driver_status") {
+        return {
+          isSupportedOs: true,
+          isRegistered: true,
+          registrySlot: "midi1",
+          dllPath: "C:\\Program Files\\museason\\midistage_winmm.dll",
+          portName: "museason",
+        }
+      }
+      if (cmd === "plugin:midistage|create_virtual_midi_input") {
+        const payload = args as {
+          name?: string
+          clientName?: string
+          shouldForwardToMidiOut?: boolean
+        }
+        return {
+          name: defaultTo(payload.name, "museason"),
+          clientName: defaultTo(payload.clientName, "museason"),
+          direction: "input",
+          isVirtual: true,
+          transport: "winmm-user-drv",
+          isDriverRegistered: true,
+        }
+      }
+      if (cmd === "plugin:midistage|create_virtual_midi_output") {
+        const payload = args as { name?: string; clientName?: string }
+        return {
+          name: defaultTo(payload.name, "museason"),
+          clientName: defaultTo(payload.clientName, "museason"),
+          direction: "output",
+          isVirtual: true,
+          transport: "winmm-user-drv",
+          isDriverRegistered: true,
+        }
+      }
+      return void 0
+    }) as unknown as TauriInvokeFn
+
+    Reflect.set(globalThis, "__TAURI_INTERNALS__", { invoke: mockTauriInvoke })
+    try {
+      const player = await createPlayer()
+      const winmm = await player.getWinmmDriverStatus()
+      expect(winmm.isSupportedOs).toBe(true)
+      expect(winmm.isRegistered).toBe(true)
+      expect(winmm.portName).toBe("museason")
+
+      const vIn = await player.createVirtualMidiInput({
+        name: "museason",
+        shouldRouteToAudio: true,
+        shouldForwardToMidiOut: true,
+      })
+      expect(vIn.transport).toBe("winmm-user-drv")
+      expect(vIn.isDriverRegistered).toBe(true)
+
+      const vOut = await player.createVirtualMidiOutput({ name: "museason" })
+      expect(vOut.transport).toBe("winmm-user-drv")
+      expect(vOut.isDriverRegistered).toBe(true)
+
+      await player.setLocalAudioMuted(true)
+      await player.sendMidiOut({ status: 0x90, data1: 60, data2: 112 })
+      await player.setLocalAudioMuted(false)
+
+      expect(
+        tauriCalls.some(
+          (c) =>
+            c.cmd === "plugin:midistage|create_virtual_midi_input" &&
+            (c.args as { shouldForwardToMidiOut?: boolean })?.shouldForwardToMidiOut === true,
+        ),
+      ).toBe(true)
+      expect(
+        tauriCalls.some(
+          (c) =>
+            c.cmd === "plugin:midistage|set_local_audio_muted" &&
+            (c.args as { isMuted?: boolean })?.isMuted === true,
+        ),
+      ).toBe(true)
+      expect(
+        tauriCalls.some(
+          (c) =>
+            c.cmd === "plugin:midistage|send_midi_out" &&
+            (c.args as { status?: number; data1?: number; data2?: number })?.data1 === 60,
+        ),
+      ).toBe(true)
+
+      await player.dispose()
+    } finally {
+      Reflect.deleteProperty(globalThis, "__TAURI_INTERNALS__")
+    }
+
+    // 2. Pure Web: sendMidiOut forwards to selected Web MIDI port & onMidiOut, plus MIDI Thru!
+    const sentWebMidiOut: number[][] = []
+    const mockOutputPort = {
+      id: "web-out-thru",
+      name: "Mock Hardware Out",
+      send: (data: number[] | Uint8Array) => {
+        sentWebMidiOut.push(Array.from(data))
+      },
+    }
+    const mockInputPort = {
+      id: "web-in-thru",
+      name: "Mock Keyboard In",
+      onmidimessage: null as ((ev: { data?: Uint8Array; timeStamp?: number }) => void) | null,
+    }
+    vi.stubGlobal("navigator", {
+      permissions: { query: async () => ({ state: "granted" }) },
+      requestMIDIAccess: async () => ({
+        inputs: { values: () => [mockInputPort].values() },
+        outputs: { values: () => [mockOutputPort].values() },
+      }),
+    })
+    try {
+      const webPlayer = await createWebPlayer()
+      const webWinmm = await webPlayer.getWinmmDriverStatus()
+      expect(webWinmm.isSupportedOs).toBe(false)
+      expect(webWinmm.isRegistered).toBe(false)
+
+      await webPlayer.setLocalAudioMuted(true)
+      await webPlayer.selectMidiPort("web-out-thru")
+      const observedOut: Array<{ kind: string; note?: number; velocity?: number }> = []
+      const offOut = webPlayer.onMidiOut((m) => {
+        observedOut.push({ kind: m.kind, note: m.note, velocity: m.velocity })
+      })
+
+      await webPlayer.sendMidiOut({ status: 0x90, data1: 67, data2: 100 })
+      expect(sentWebMidiOut).toEqual([[0x90, 67, 100]])
+      expect(observedOut).toEqual([{ kind: "noteon", note: 67, velocity: 100 }])
+
+      // Enable MIDI Thru on input -> incoming keyboard note forwards directly to Web MIDI OUT!
+      await webPlayer.selectMidiInputPort({
+        portId: "web-in-thru",
+        shouldRouteToAudio: false,
+        shouldForwardToMidiOut: true,
+      })
+      mockInputPort.onmidimessage?.({ data: new Uint8Array([0x90, 72, 118]), timeStamp: 55 })
+      expect(sentWebMidiOut).toEqual([
+        [0x90, 67, 100],
+        [0x90, 72, 118],
+      ])
+      expect(observedOut[1]).toEqual({ kind: "noteon", note: 72, velocity: 118 })
+
+      offOut()
+      await webPlayer.dispose()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {
     const testDir = path.dirname(fileURLToPath(import.meta.url))
     const webDir = path.resolve(testDir, "..", "src", "web")

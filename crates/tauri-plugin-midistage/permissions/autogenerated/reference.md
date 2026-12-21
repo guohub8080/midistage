@@ -10,6 +10,9 @@ Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sam
 - `allow-list-midi-ports`
 - `allow-select-midi-port`
 - `allow-create-virtual-midi-output`
+- `allow-send-midi-out`
+- `allow-set-local-audio-muted`
+- `allow-get-winmm-driver-status`
 - `allow-list-midi-input-ports`
 - `allow-select-midi-input-port`
 - `allow-create-virtual-midi-input`
@@ -190,6 +193,32 @@ Enables the get_slot_stats command without any pre-configured scope.
 <td>
 
 Denies the get_slot_stats command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-get-winmm-driver-status`
+
+</td>
+<td>
+
+Enables the get_winmm_driver_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-get-winmm-driver-status`
+
+</td>
+<td>
+
+Denies the get_winmm_driver_status command without any pre-configured scope.
 
 </td>
 </tr>
@@ -1003,6 +1032,32 @@ Denies the send_live_midi command without any pre-configured scope.
 <tr>
 <td>
 
+`midistage:allow-send-midi-out`
+
+</td>
+<td>
+
+Enables the send_midi_out command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-send-midi-out`
+
+</td>
+<td>
+
+Denies the send_midi_out command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `midistage:allow-set-live-soundfont`
 
 </td>
@@ -1022,6 +1077,32 @@ Enables the set_live_soundfont command without any pre-configured scope.
 <td>
 
 Denies the set_live_soundfont command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-set-local-audio-muted`
+
+</td>
+<td>
+
+Enables the set_local_audio_muted command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-set-local-audio-muted`
+
+</td>
+<td>
+
+Denies the set_local_audio_muted command without any pre-configured scope.
 
 </td>
 </tr>

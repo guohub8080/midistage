@@ -1,0 +1,21 @@
+[package]
+name = "midistage-winmm-drv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Clean-room pure-Rust Windows user-mode WinMM bidirectional virtual MIDI driver DLL and IPC bridge (no kernel driver, no loopMIDI)"
+
+[lib]
+name = "midistage_winmm"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "midistage-winmm-setup"
+path = "src/bin/midistage-winmm-setup.rs"
+
+[dependencies]
+serde.workspace = true

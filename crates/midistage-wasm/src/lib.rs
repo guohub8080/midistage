@@ -985,6 +985,20 @@ pub unsafe extern "C" fn ms_set_emit_external_midi(
     0
 }
 
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_local_audio_muted(
+    handle: *mut WasmHandle,
+    is_muted: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.set_local_audio_muted(is_muted != 0);
+    0
+}
+
 /// Renders `frames` stereo samples into internal planar buffers (`ms_left_ptr` / `ms_right_ptr`)
 /// and packs any external MIDI packets into `ms_midi_out_ptr` (8 bytes per packet).
 ///
