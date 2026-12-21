@@ -79,6 +79,8 @@ pub struct ScoreTrack {
     #[serde(default)]
     pub default_program: u8,
     #[serde(default)]
+    pub sound_font_id: Option<String>,
+    #[serde(default)]
     pub notes: Vec<ScoreNote>,
     #[serde(default)]
     pub controls: Vec<ScoreControlEvent>,
@@ -88,6 +90,8 @@ pub struct ScoreTrack {
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackScore {
     pub ppqn: u32,
+    #[serde(default)]
+    pub default_sound_font_id: Option<String>,
     #[serde(default)]
     pub time_signatures: Vec<TimeSignaturePoint>,
     #[serde(default)]
@@ -114,6 +118,8 @@ pub struct TrackSummary {
     pub note_count: usize,
     pub is_muted: bool,
     pub is_solo: bool,
+    #[serde(default)]
+    pub sound_font_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +130,10 @@ pub struct LoadSummary {
     pub duration_seconds: f64,
     pub tracks: Vec<TrackSummary>,
     pub required_programs: Vec<RequiredProgram>,
+    #[serde(default)]
+    pub required_sound_fonts: Vec<String>,
+    #[serde(default)]
+    pub missing_sound_fonts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

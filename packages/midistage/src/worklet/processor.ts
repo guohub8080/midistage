@@ -57,6 +57,38 @@ interface MidiStageWasmExports {
   ms_unload_sample_slot: (handle: number, bank: number, program: number) => number
   ms_set_slot_budget: (handle: number, maxSlotCount: number, maxSlotBytes: number) => number
   ms_slot_stats_json: (handle: number) => number
+  ms_register_soundfont: (
+    handle: number,
+    idPtr: number,
+    idLen: number,
+    sf2Ptr: number,
+    sf2Len: number,
+  ) => number
+  ms_register_sample_wav: (
+    handle: number,
+    idPtr: number,
+    idLen: number,
+    shouldReplace: number,
+    cfgPtr: number,
+    cfgLen: number,
+    wavPtr: number,
+    wavLen: number,
+  ) => number
+  ms_register_sample_pcm: (
+    handle: number,
+    idPtr: number,
+    idLen: number,
+    shouldReplace: number,
+    sampleRate: number,
+    channels: number,
+    cfgPtr: number,
+    cfgLen: number,
+    pcmPtr: number,
+    pcmByteLen: number,
+  ) => number
+  ms_has_soundfont: (handle: number, idPtr: number, idLen: number) => number
+  ms_unregister_soundfont: (handle: number, idPtr: number, idLen: number) => number
+  ms_list_soundfonts_json: (handle: number) => number
   ms_play: (handle: number) => number
   ms_pause: (handle: number) => number
   ms_stop: (handle: number) => number
@@ -443,6 +475,105 @@ class MidiStageWorkletProcessor extends BaseWorkletProcessor {
         this.#assertRc(wasm.ms_slot_stats_json(this.#handle))
         return JSON.parse(this.#readResultString())
       }
+      case "register-soundfont": {
+        const payload = msg.payload as { id: string; buffer: ArrayBuffer }
+        const idBytes = encodeUtf8(payload.id)
+        const rc = this.#withTwoBytes({
+          first: idBytes,
+          second: new Uint8Array(payload.buffer),
+          fn: (slices) =>
+            wasm.ms_register_soundfont(
+              this.#handle,
+              slices.firstPtr,
+              slices.firstLen,
+              slices.secondPtr,
+              slices.secondLen,
+            ),
+        })
+        this.#assertRc(rc)
+        return JSON.parse(this.#readResultString())
+      }
+      case "register-sample-wav": {
+        const payload = msg.payload as {
+          id: string
+          shouldReplace: boolean
+          configJson: string
+          buffer: ArrayBuffer
+        }
+        const idBytes = encodeUtf8(payload.id)
+        const cfgBytes = payload.configJson.length > 0 ? encodeUtf8(payload.configJson) : new Uint8Array(0)
+        const rc = this.#withThreeBytes({
+          first: idBytes,
+          second: cfgBytes,
+          third: new Uint8Array(payload.buffer),
+          fn: (s) =>
+            wasm.ms_register_sample_wav(
+              this.#handle,
+              s.firstPtr,
+              s.firstLen,
+              payload.shouldReplace ? 1 : 0,
+              s.secondPtr,
+              s.secondLen,
+              s.thirdPtr,
+              s.thirdLen,
+            ),
+        })
+        this.#assertRc(rc)
+        return JSON.parse(this.#readResultString())
+      }
+      case "register-sample-pcm": {
+        const payload = msg.payload as {
+          id: string
+          shouldReplace: boolean
+          sampleRate: number
+          channels: number
+          configJson: string
+          buffer: ArrayBuffer
+        }
+        const idBytes = encodeUtf8(payload.id)
+        const cfgBytes = payload.configJson.length > 0 ? encodeUtf8(payload.configJson) : new Uint8Array(0)
+        const rc = this.#withThreeBytes({
+          first: idBytes,
+          second: cfgBytes,
+          third: new Uint8Array(payload.buffer),
+          fn: (s) =>
+            wasm.ms_register_sample_pcm(
+              this.#handle,
+              s.firstPtr,
+              s.firstLen,
+              payload.shouldReplace ? 1 : 0,
+              payload.sampleRate,
+              payload.channels,
+              s.secondPtr,
+              s.secondLen,
+              s.thirdPtr,
+              s.thirdLen,
+            ),
+        })
+        this.#assertRc(rc)
+        return JSON.parse(this.#readResultString())
+      }
+      case "has-soundfont": {
+        const idBytes = encodeUtf8((msg.payload as { id: string }).id)
+        const rc = this.#withBytes({
+          bytes: idBytes,
+          fn: (s) => wasm.ms_has_soundfont(this.#handle, s.ptr, s.len),
+        })
+        return rc === 1
+      }
+      case "unregister-soundfont": {
+        const idBytes = encodeUtf8((msg.payload as { id: string }).id)
+        const rc = this.#withBytes({
+          bytes: idBytes,
+          fn: (s) => wasm.ms_unregister_soundfont(this.#handle, s.ptr, s.len),
+        })
+        this.#assertRc(rc)
+        return void 0
+      }
+      case "list-soundfonts": {
+        this.#assertRc(wasm.ms_list_soundfonts_json(this.#handle))
+        return JSON.parse(this.#readResultString())
+      }
       case "play":
         this.#assertRc(wasm.ms_play(this.#handle))
         return void 0
@@ -586,6 +717,65 @@ class MidiStageWorkletProcessor extends BaseWorkletProcessor {
       }
       return args.fn({ firstPtr, firstLen, secondPtr, secondLen })
     } finally {
+      if (secondLen > 0 && secondPtr !== 0) {
+        wasm.ms_free(secondPtr, secondLen)
+      }
+      if (firstLen > 0 && firstPtr !== 0) {
+        wasm.ms_free(firstPtr, firstLen)
+      }
+    }
+  }
+
+  #withThreeBytes(args: {
+    first: Uint8Array
+    second: Uint8Array
+    third: Uint8Array
+    fn: (slices: {
+      firstPtr: number
+      firstLen: number
+      secondPtr: number
+      secondLen: number
+      thirdPtr: number
+      thirdLen: number
+    }) => number
+  }): number {
+    const wasm = this.#requireWasm()
+    const firstLen = args.first.byteLength
+    const secondLen = args.second.byteLength
+    const thirdLen = args.third.byteLength
+    const firstPtr = firstLen > 0 ? wasm.ms_alloc(firstLen) : 0
+    if (firstLen > 0 && firstPtr === 0) {
+      throw new Error(`WASM allocation failed for ${firstLen} bytes`)
+    }
+    let secondPtr = 0
+    let thirdPtr = 0
+    try {
+      if (secondLen > 0) {
+        secondPtr = wasm.ms_alloc(secondLen)
+        if (secondPtr === 0) {
+          throw new Error(`WASM allocation failed for ${secondLen} bytes`)
+        }
+      }
+      if (thirdLen > 0) {
+        thirdPtr = wasm.ms_alloc(thirdLen)
+        if (thirdPtr === 0) {
+          throw new Error(`WASM allocation failed for ${thirdLen} bytes`)
+        }
+      }
+      if (firstLen > 0) {
+        new Uint8Array(wasm.memory.buffer, firstPtr, firstLen).set(args.first)
+      }
+      if (secondLen > 0) {
+        new Uint8Array(wasm.memory.buffer, secondPtr, secondLen).set(args.second)
+      }
+      if (thirdLen > 0) {
+        new Uint8Array(wasm.memory.buffer, thirdPtr, thirdLen).set(args.third)
+      }
+      return args.fn({ firstPtr, firstLen, secondPtr, secondLen, thirdPtr, thirdLen })
+    } finally {
+      if (thirdLen > 0 && thirdPtr !== 0) {
+        wasm.ms_free(thirdPtr, thirdLen)
+      }
       if (secondLen > 0 && secondPtr !== 0) {
         wasm.ms_free(secondPtr, secondLen)
       }

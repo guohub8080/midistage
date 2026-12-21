@@ -6,6 +6,7 @@ use crate::model::{
     LoadSummary, MetronomeBeat, PlaybackScore, PlayheadSnapshot, RawMidiPacket, SlotMemoryStats,
     TimelineEvent, TimelineEventKind, TrackSummary, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
 };
+use crate::registry::{RegisteredSoundFontInfo, SharedSoundFontRegistry};
 use crate::sampler::{SampleZone, SampleZoneConfig};
 use crate::synth::{SlottedSynthRouter, SynthBackend};
 use crate::tempo::TempoMap;
@@ -107,16 +108,97 @@ impl MidiStageEngine {
 
     pub fn load_midi(&mut self, bytes: &[u8]) -> Result<LoadSummary, MidistageError> {
         let seq = parse_smf(bytes)?;
-        let summary = seq.summary();
+        let mut summary = seq.summary();
         self.apply_sequence(seq);
+        summary.missing_sound_fonts =
+            self.compute_missing_sound_fonts(&summary.required_sound_fonts);
         Ok(summary)
     }
 
     pub fn load_score(&mut self, score: &PlaybackScore) -> Result<LoadSummary, MidistageError> {
         let seq = build_from_score(score)?;
-        let summary = seq.summary();
+        let mut summary = seq.summary();
         self.apply_sequence(seq);
+        summary.missing_sound_fonts =
+            self.compute_missing_sound_fonts(&summary.required_sound_fonts);
         Ok(summary)
+    }
+
+    /// Attaches an external shared SoundFont registry so multiple `MidiStageEngine` instances
+    /// share the exact same parsed `Arc<SoundFont>` memory with zero duplication.
+    pub fn use_shared_registry(&mut self, registry: SharedSoundFontRegistry) {
+        self.synth.set_shared_registry(registry);
+    }
+
+    pub fn shared_registry(&self) -> SharedSoundFontRegistry {
+        self.synth.registry().clone()
+    }
+
+    /// Registers a named `.sf2` SoundFont in the shared registry (auto-deduplicated by id & SHA-256).
+    pub fn register_soundfont(
+        &mut self,
+        id: &str,
+        sf2_bytes: &[u8],
+    ) -> Result<RegisteredSoundFontInfo, MidistageError> {
+        self.synth.registry().register_sf2(id, sf2_bytes)
+    }
+
+    /// Registers a named `.wav` Sampler instrument in the shared registry.
+    pub fn register_sample_wav(
+        &mut self,
+        id: &str,
+        wav_bytes: &[u8],
+        config: SampleZoneConfig,
+        should_replace: bool,
+    ) -> Result<RegisteredSoundFontInfo, MidistageError> {
+        let zone = SampleZone::from_wav_bytes(wav_bytes, config)?;
+        let info = self
+            .synth
+            .registry()
+            .register_sampler_zone(id, zone, should_replace)?;
+        self.synth.evict_named_instance(id);
+        Ok(info)
+    }
+
+    /// Registers a named interleaved `i16` PCM Sampler instrument in the shared registry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_sample_pcm(
+        &mut self,
+        id: &str,
+        pcm_i16: &[i16],
+        channels: u16,
+        sample_rate: u32,
+        config: SampleZoneConfig,
+        should_replace: bool,
+    ) -> Result<RegisteredSoundFontInfo, MidistageError> {
+        let zone = SampleZone::from_interleaved_i16(pcm_i16, channels, sample_rate, config)?;
+        let info = self
+            .synth
+            .registry()
+            .register_sampler_zone(id, zone, should_replace)?;
+        self.synth.evict_named_instance(id);
+        Ok(info)
+    }
+
+    pub fn has_soundfont(&self, id: &str) -> bool {
+        self.synth.registry().contains(id)
+    }
+
+    pub fn unregister_soundfont(&mut self, id: &str) -> bool {
+        self.synth.evict_named_instance(id);
+        self.synth.registry().unregister(id)
+    }
+
+    pub fn list_soundfonts(&self) -> Vec<RegisteredSoundFontInfo> {
+        self.synth.registry().list()
+    }
+
+    fn compute_missing_sound_fonts(&self, required: &[String]) -> Vec<String> {
+        required
+            .iter()
+            .filter(|id| !self.synth.registry().contains(id))
+            .cloned()
+            .collect()
     }
 
     pub fn load_soundfont_full(&mut self, sf2_bytes: &[u8]) -> Result<usize, MidistageError> {
@@ -634,8 +716,19 @@ impl MidiStageEngine {
                 let sounded_pitch = self.apply_transpose(ch, *pitch);
                 let bank = self.channel_states[ch_idx].effective_bank(ch);
                 let program = self.channel_states[ch_idx].program;
-                self.synth
-                    .note_on(ch, bank, program, sounded_pitch, *velocity);
+                let track_sf_id = self
+                    .tracks
+                    .get(event.track_index)
+                    .and_then(|t| t.sound_font_id.as_deref())
+                    .map(str::to_owned);
+                self.synth.note_on_named(
+                    track_sf_id.as_deref(),
+                    ch,
+                    bank,
+                    program,
+                    sounded_pitch,
+                    *velocity,
+                );
                 self.push_external_midi(sample_offset, 0x90 | ch, sounded_pitch, *velocity);
 
                 if let Some(m_id) = measure_id {
@@ -826,6 +919,7 @@ mod tests {
     fn sample_score() -> PlaybackScore {
         PlaybackScore {
             ppqn: 480,
+            default_sound_font_id: None,
             time_signatures: vec![
                 TimeSignaturePoint {
                     tick: 0,
@@ -859,6 +953,7 @@ mod tests {
                     default_channel: 0,
                     default_bank: 0,
                     default_program: 0,
+                    sound_font_id: None,
                     notes: vec![
                         ScoreNote {
                             start_tick: 0,
@@ -901,6 +996,7 @@ mod tests {
                     default_channel: 9,
                     default_bank: 128,
                     default_program: 0,
+                    sound_font_id: None,
                     notes: vec![ScoreNote {
                         start_tick: 0,
                         duration_ticks: 240,
@@ -1054,6 +1150,7 @@ mod tests {
         // Piano (0:0) stays pinned & reused in RAM; mounting Flute (0:73) evicts unpinned Drums (128:0)!
         let score2 = PlaybackScore {
             ppqn: 480,
+            default_sound_font_id: None,
             time_signatures: vec![],
             tempo_events: vec![],
             tracks: vec![
@@ -1063,6 +1160,7 @@ mod tests {
                     default_channel: 0,
                     default_bank: 0,
                     default_program: 0,
+                    sound_font_id: None,
                     notes: vec![ScoreNote {
                         start_tick: 0,
                         duration_ticks: 240,
@@ -1080,6 +1178,7 @@ mod tests {
                     default_channel: 1,
                     default_bank: 0,
                     default_program: 73,
+                    sound_font_id: None,
                     notes: vec![ScoreNote {
                         start_tick: 0,
                         duration_ticks: 240,
@@ -1104,5 +1203,95 @@ mod tests {
         assert!(stats.loaded_slots.iter().any(|s| s.bank == 0 && s.program == 0));
         assert!(stats.loaded_slots.iter().any(|s| s.bank == 0 && s.program == 73));
         assert!(!stats.loaded_slots.iter().any(|s| s.bank == 128 && s.program == 0));
+    }
+
+    #[test]
+    fn shared_named_registry_mixes_soundfont_and_sampler_across_engines() {
+        let registry = SharedSoundFontRegistry::new();
+        let pcm: Vec<i16> = (0..2400)
+            .map(|i| ((i as f32 * 0.06).sin() * 20_000.0) as i16)
+            .collect();
+
+        let mut engine_a = MidiStageEngine::new(48_000).unwrap();
+        let mut engine_b = MidiStageEngine::new(48_000).unwrap();
+        engine_a.use_shared_registry(registry.clone());
+        engine_b.use_shared_registry(registry.clone());
+
+        let score = PlaybackScore {
+            ppqn: 480,
+            default_sound_font_id: None,
+            time_signatures: vec![],
+            tempo_events: vec![],
+            tracks: vec![
+                ScoreTrack {
+                    id: "guzheng".to_owned(),
+                    name: "Guzheng".to_owned(),
+                    default_channel: 0,
+                    default_bank: 0,
+                    default_program: 0,
+                    sound_font_id: Some("guohub/guzheng-solo".to_owned()),
+                    notes: vec![ScoreNote {
+                        start_tick: 0,
+                        duration_ticks: 480,
+                        pitch: 60,
+                        velocity: 100,
+                        channel: None,
+                        note_id: Some("g1".to_owned()),
+                        measure_id: None,
+                    }],
+                    controls: vec![],
+                },
+                ScoreTrack {
+                    id: "pad".to_owned(),
+                    name: "Fallback Pad".to_owned(),
+                    default_channel: 1,
+                    default_bank: 0,
+                    default_program: 0,
+                    sound_font_id: None,
+                    notes: vec![ScoreNote {
+                        start_tick: 0,
+                        duration_ticks: 480,
+                        pitch: 67,
+                        velocity: 90,
+                        channel: None,
+                        note_id: Some("p1".to_owned()),
+                        measure_id: None,
+                    }],
+                    controls: vec![],
+                },
+            ],
+        };
+
+        let before = engine_a.load_score(&score).unwrap();
+        assert_eq!(
+            before.required_sound_fonts,
+            vec!["guohub/guzheng-solo".to_owned()]
+        );
+        assert_eq!(
+            before.missing_sound_fonts,
+            vec!["guohub/guzheng-solo".to_owned()]
+        );
+
+        engine_a
+            .register_sample_pcm(
+                "guohub/guzheng-solo",
+                &pcm,
+                1,
+                48_000,
+                SampleZoneConfig::default(),
+                true,
+            )
+            .unwrap();
+        assert!(engine_b.has_soundfont("guohub/guzheng-solo"));
+
+        let after_b = engine_b.load_score(&score).unwrap();
+        assert!(after_b.missing_sound_fonts.is_empty());
+
+        engine_b.play();
+        let mut l = vec![0.0_f32; 256];
+        let mut r = vec![0.0_f32; 256];
+        engine_b.render_stereo(&mut l, &mut r);
+        let peak = l.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+        assert!(peak > 0.05);
     }
 }

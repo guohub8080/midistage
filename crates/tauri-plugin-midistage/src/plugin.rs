@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use midistage_core::{
-    LoadSummary, PlaybackScore, PlayheadSnapshot, SampleZoneConfig, SlotMemoryStats,
+    LoadSummary, PlaybackScore, PlayheadSnapshot, RegisteredSoundFontInfo, SampleZoneConfig,
+    SlotMemoryStats,
 };
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{Manager, Runtime, State};
@@ -229,6 +230,83 @@ fn get_slot_stats(state: State<'_, PluginState>) -> Result<SlotMemoryStats, Nati
 }
 
 #[tauri::command]
+fn register_soundfont_bytes(
+    state: State<'_, PluginState>,
+    id: String,
+    bytes: Vec<u8>,
+) -> Result<RegisteredSoundFontInfo, NativeError> {
+    state.with_stage(|stage| stage.register_soundfont_bytes(id, bytes))
+}
+
+#[tauri::command]
+fn register_soundfont_file(
+    state: State<'_, PluginState>,
+    id: String,
+    file_path: String,
+) -> Result<RegisteredSoundFontInfo, NativeError> {
+    let path = PathBuf::from(file_path);
+    state.with_stage(|stage| stage.register_soundfont_file(id, &path))
+}
+
+#[tauri::command]
+fn register_sample_wav(
+    state: State<'_, PluginState>,
+    id: String,
+    bytes: Vec<u8>,
+    config: Option<SampleZoneConfig>,
+    should_replace: Option<bool>,
+) -> Result<RegisteredSoundFontInfo, NativeError> {
+    state.with_stage(|stage| {
+        stage.register_sample_wav(
+            id,
+            bytes,
+            config.unwrap_or_default(),
+            should_replace.unwrap_or(true),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn register_sample_pcm(
+    state: State<'_, PluginState>,
+    id: String,
+    pcm_i16: Vec<i16>,
+    channels: u16,
+    sample_rate: u32,
+    config: Option<SampleZoneConfig>,
+    should_replace: Option<bool>,
+) -> Result<RegisteredSoundFontInfo, NativeError> {
+    state.with_stage(|stage| {
+        stage.register_sample_pcm(
+            id,
+            pcm_i16,
+            channels,
+            sample_rate,
+            config.unwrap_or_default(),
+            should_replace.unwrap_or(true),
+        )
+    })
+}
+
+#[tauri::command]
+fn has_soundfont(state: State<'_, PluginState>, id: String) -> Result<bool, NativeError> {
+    state.with_stage(|stage| stage.has_soundfont(id))
+}
+
+#[tauri::command]
+fn unregister_soundfont(state: State<'_, PluginState>, id: String) -> Result<(), NativeError> {
+    state.with_stage(|stage| stage.unregister_soundfont(id))
+}
+
+#[tauri::command]
+fn list_soundfonts(
+    state: State<'_, PluginState>,
+) -> Result<Vec<RegisteredSoundFontInfo>, NativeError> {
+    state.with_stage(|stage| stage.list_soundfonts())
+}
+
+#[tauri::command]
 fn play(state: State<'_, PluginState>) -> Result<(), NativeError> {
     state.with_stage(|stage| stage.play())
 }
@@ -334,6 +412,13 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             unload_sample_slot,
             set_slot_budget,
             get_slot_stats,
+            register_soundfont_bytes,
+            register_soundfont_file,
+            register_sample_wav,
+            register_sample_pcm,
+            has_soundfont,
+            unregister_soundfont,
+            list_soundfonts,
             play,
             pause,
             stop,

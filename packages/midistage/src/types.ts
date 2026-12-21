@@ -42,12 +42,16 @@ export interface ScoreTrack {
   defaultChannel?: number
   defaultBank?: number
   defaultProgram?: number
+  /** Optional named SoundFont or Sampler ID registered via `loadSoundFont` / `registerSoundFonts`. */
+  soundFontId?: string
   notes: ScoreNote[]
   controls?: ScoreControlEvent[]
 }
 
 export interface PlaybackScore {
   ppqn: number
+  /** Optional score-wide default SoundFont or Sampler ID for tracks without an explicit `soundFontId`. */
+  defaultSoundFontId?: string
   timeSignatures?: TimeSignaturePoint[]
   tempoEvents?: TempoPoint[]
   tracks: ScoreTrack[]
@@ -67,6 +71,7 @@ export interface TrackSummary {
   noteCount: number
   isMuted: boolean
   isSolo: boolean
+  soundFontId?: string
 }
 
 export interface LoadSummary {
@@ -75,6 +80,49 @@ export interface LoadSummary {
   durationSeconds: number
   tracks: TrackSummary[]
   requiredPrograms: RequiredProgram[]
+  requiredSoundFonts: string[]
+  missingSoundFonts: string[]
+}
+
+export interface RegisteredSoundFontInfo {
+  id: string
+  kind: "sf2" | "sampler"
+  sha256: string
+  approxBytes: number
+  presetCount: number
+  isReusedFromCache: boolean
+}
+
+export interface SoundFontSource {
+  /** Custom unique ID inside midistage (e.g. `"guohub/steinway-d"` or `"book/guzheng-v1"`). */
+  id: string
+  /** `"sf2"` (default) for SoundFont 2 banks, or `"sample"` for multi-zone custom Sampler instruments. */
+  kind?: "sf2" | "sample"
+  /** Remote CDN URL, relative book path (via `resolveAssetUrl`), or decrypted `blob:` URL. */
+  url?: string | URL
+  /** Raw `.sf2` / `.wav` / audio bytes (e.g. bundled asset or user drag-and-drop). */
+  bytes?: Uint8Array
+  /** Optional local filesystem path for Tauri native zero-JS-copy loading. */
+  filePath?: string
+  /** Lazy async loader (e.g. reading from an ExPubBook or custom virtual archive on demand). */
+  load?: () => Promise<Uint8Array | ArrayBuffer>
+  /** Optional SHA-256 content fingerprint for immutable cross-score caching & deduplication. */
+  sha256?: string
+  /**
+   * Whether to persist fetched bytes in the local `SoundBankCache`.
+   * Automatically `false` for `blob:` / `data:` URLs (safe for ExPubBook encrypted `assets-enc/`).
+   */
+  shouldPersistCache?: boolean
+  /** Sampler options when `kind === "sample"`. */
+  sampleConfig?: SampleZoneConfig
+  /** Hint for `"sample"` bytes when using `bytes` / `url` / `load`: `"wav"` (Rust WAV) or `"audio"` (AudioContext decode). */
+  sampleFormat?: "wav" | "audio"
+  /** Pre-decoded interleaved PCM when `kind === "sample"`. */
+  pcm?: Int16Array | Float32Array
+  sampleRate?: number
+  channels?: number
+  /** When `kind === "sample"`, whether to replace existing zones under `id` (default `true`; `false` layers zones). */
+  shouldReplace?: boolean
 }
 
 export interface PlayheadSnapshot {
@@ -237,6 +285,11 @@ export interface PlayerClient {
   getCapabilities: () => CapabilityReport
   loadMidi: (bytes: Uint8Array) => Promise<LoadSummary>
   loadScore: (score: PlaybackScore) => Promise<LoadSummary>
+  loadSoundFont: (source: SoundFontSource) => Promise<RegisteredSoundFontInfo>
+  registerSoundFonts: (sources: SoundFontSource | readonly SoundFontSource[]) => void
+  hasSoundFont: (id: string) => Promise<boolean>
+  unregisterSoundFont: (id: string) => Promise<void>
+  listSoundFonts: () => Promise<RegisteredSoundFontInfo[]>
   loadSoundFontFull: (bytes: Uint8Array) => Promise<void>
   clearSoundFontFull: () => Promise<void>
   loadSoundFontSlot: (slot: SoundFontSlotTarget) => Promise<void>
@@ -270,6 +323,10 @@ export interface WebPlayerOptions {
   workletUrl?: string | URL
   audioContext?: AudioContext
   soundBankProvider?: SoundBankProvider
+  /** Shared named SoundFont/Sampler library (zero global singleton; shareable across players & ExPubBooks). */
+  soundFontLibrary?: import("./soundfont-library.js").SoundFontLibrary
+  /** Optional URL resolver (drop-in for ExPubBook `resolveExPubBookAssetUrl`). */
+  resolveAssetUrl?: (input: string | URL) => string
   isWebMidiEnabled?: boolean
   probeTimeoutMs?: number
 }

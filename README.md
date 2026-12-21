@@ -4,7 +4,8 @@
 
 - **纯 Web 静态打包（`midistage/web`）**：单线程零 `wasm-bindgen` WASM `AudioWorklet` + Web MIDI，**100% 零 `@tauri-apps/*` 依赖、零 `SharedArrayBuffer` / `COOP-COEP` 门槛**，专为五线谱网页、简谱网页与练琴工具打造。
 - **Tauri 2 双端同构（`midistage` + `midistage/tauri`）**：通过 `has(globalThis, "__TAURI_INTERNALS__")` 探测运行时，优先原生 `cpal` + `midir`，异常自动降级到 Web 层；同进程静态链接至 Win / Mac / Linux / iOS / Android。
-- **SoundFont 零内置 + 分层供给 + 纯采样器**：引擎本体不含 `.sf2` 资产，支持用户整包拖入、按 `requiredPrograms` 懒加载裁剪切片热插拔、直接挂载自定义 `.wav`/`.mp3`/PCM 多音区采样器（单采样变调弹旋律或自定义鼓组），以及 0 KB 基础波形首响兜底。
+- **SoundFont 零内置 + 命名共享注册表 + 纯采样器**：引擎本体不含 `.sf2` 资产。通过 `loadSoundFont` / `registerSoundFonts` 按自定义命名空间 `id`（如 `guohub/steinway-d`、`guohub/guzheng-solo`）独立装载 `.sf2` 或 `.wav`/`.mp3`/PCM 采样器，底层按 `id` + SHA-256 自动共享内存（Rust `Arc<SoundFont>`）并跨谱缓存复用；同一首 MIDI / `PlaybackScore` 内各轨可直接按 `soundFontId` 或 SMF Meta 标签（`@sf:<id>` / `[sf:<id>]` / `sf=<id>`）自由混用 SoundFont 与 Sampler；同时支持 `requiredPrograms` 裁剪切片热插拔与 0 KB 基础波形首响兜底。
+- **ExPubBook 交互书原生兼容**：默认内联编译后的 `worklet.js` 为 Blob URL（避免 standalone/remote 书包 404/跨域）、保留静态 `new URL("./wasm/midistage_wasm.wasm", import.meta.url)` 供构建器自动重写打包、零模块级全局可变单例（兼容 `shared: ['midistage']` 与 `expubBookHostShared`）、支持 `resolveAssetUrl` 透传，且对 `blob:`/`data:` 解密资产 URL 自动跳过落盘缓存。
 - **双生态分发**：JS/TS 端支持 npm / GitHub 预构建安装（消费方免装 Rust）；Rust 端根 Cargo Workspace 支持 crates.io 与 GitHub `git` 依赖直接引用 `midistage-core` / `tauri-plugin-midistage`。
 
 ## 仓库模块

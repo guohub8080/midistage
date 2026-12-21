@@ -1,8 +1,9 @@
 import { defaultTo } from "es-toolkit/compat"
-import { isNotNil } from "es-toolkit/predicate"
+import { isNil, isNotNil } from "es-toolkit/predicate"
 
 import { toErrorMessage } from "../runtime.js"
 import { NullSoundBankProvider } from "../soundbank.js"
+import { createSoundFontLibrary } from "../soundfont-library.js"
 import type {
   AudioBackendKind,
   CapabilityAttempt,
@@ -14,9 +15,11 @@ import type {
   PlayerClient,
   PlayheadListener,
   PlayheadSnapshot,
+  RegisteredSoundFontInfo,
   SampleZoneLoadOptions,
   SoundBankProvider,
   SoundFontSlotTarget,
+  SoundFontSource,
   WebPlayerOptions,
 } from "../types.js"
 import { SilentClockBackend } from "./silent-clock.js"
@@ -42,6 +45,15 @@ export type {
   SoundBankCacheEntry,
   SoundBankCacheOptions,
 } from "../soundbank-cache.js"
+export {
+  createSoundFontLibrary,
+  SoundFontLibrary,
+} from "../soundfont-library.js"
+export type {
+  AssetUrlResolver,
+  SoundFontLibraryOptions,
+  SoundFontLibraryStats,
+} from "../soundfont-library.js"
 export type * from "../types.js"
 
 export interface WebPlayerInternalOptions extends WebPlayerOptions {
@@ -127,15 +139,100 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     opts.soundBankProvider,
     new NullSoundBankProvider(),
   )
+  const library = defaultTo(
+    opts.soundFontLibrary,
+    createSoundFontLibrary({ resolveAssetUrl: opts.resolveAssetUrl }),
+  )
   const activeEngine = isNotNil(wasmBackend) ? wasmBackend : (silentBackend as SilentClockBackend)
 
-  const hydrateSoundBank = async (summary: LoadSummary): Promise<void> => {
+  const loadSoundFont = async (source: SoundFontSource): Promise<RegisteredSoundFontInfo> => {
+    const id = source.id.trim()
+    if (id.length === 0) {
+      throw new Error("loadSoundFont requires a non-empty id")
+    }
+    library.register(source)
+    const kind = defaultTo(source.kind, "sf2")
+
+    // Fast path: if this exact named SF2 is already registered in shared engine memory, skip all I/O.
+    if (kind === "sf2" && (await activeEngine.hasSoundFont(id))) {
+      const existingList = await activeEngine.listSoundFonts()
+      const existing = existingList.find((item) => item.id === id)
+      if (isNotNil(existing)) {
+        return { ...existing, isReusedFromCache: true }
+      }
+    }
+
+    if (kind === "sample") {
+      if (isNotNil(source.pcm)) {
+        return activeEngine.registerSampleZone({
+          id,
+          shouldReplace: source.shouldReplace,
+          config: source.sampleConfig,
+          pcm: source.pcm,
+          sampleRate: source.sampleRate,
+          channels: source.channels,
+        })
+      }
+      const bytes = await library.resolveBytes(source)
+      const hasRiffHeader =
+        bytes.byteLength >= 12 &&
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46
+      const isWav =
+        source.sampleFormat === "wav" ? true : isNil(source.sampleFormat) ? hasRiffHeader : false
+      return activeEngine.registerSampleZone({
+        id,
+        shouldReplace: source.shouldReplace,
+        config: source.sampleConfig,
+        ...(isWav ? { wavBytes: bytes } : { audioBytes: bytes }),
+      })
+    }
+
+    const sf2Bytes = await library.resolveBytes(source)
+    return activeEngine.registerSoundFontBytes({ id, bytes: sf2Bytes })
+  }
+
+  const hydrateNamedSoundFonts = async (summary: LoadSummary): Promise<LoadSummary> => {
+    const missing = defaultTo(summary.missingSoundFonts, [])
+    if (missing.length === 0) {
+      return summary
+    }
+    const remainingMissing: string[] = []
+    const tasks: Promise<void>[] = []
+
+    for (const id of missing) {
+      const registeredSource = library.get(id)
+      if (isNil(registeredSource)) {
+        remainingMissing.push(id)
+        continue
+      }
+      tasks.push(
+        loadSoundFont(registeredSource)
+          .then(() => void 0)
+          .catch(() => {
+            remainingMissing.push(id)
+          }),
+      )
+    }
+
+    await Promise.all(tasks)
+    return {
+      ...summary,
+      missingSoundFonts: remainingMissing,
+    }
+  }
+
+  const hydrateSoundBank = async (summary: LoadSummary): Promise<LoadSummary> => {
+    const afterNamed = await hydrateNamedSoundFonts(summary)
     await provider.hydrate({
-      requiredPrograms: summary.requiredPrograms,
+      requiredPrograms: afterNamed.requiredPrograms,
       loadFullSoundFont: (bytes: Uint8Array) => activeEngine.loadSoundFontFull(bytes),
       loadSoundFontSlot: (slot: SoundFontSlotTarget) => activeEngine.loadSoundFontSlot(slot),
       getSlotStats: () => activeEngine.getSlotStats(),
     })
+    return afterNamed
   }
 
   return {
@@ -151,14 +248,22 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     }),
     loadMidi: async (bytes: Uint8Array) => {
       const summary = await activeEngine.loadMidi(bytes)
-      await hydrateSoundBank(summary)
-      return summary
+      return hydrateSoundBank(summary)
     },
     loadScore: async (score: PlaybackScore) => {
       const summary = await activeEngine.loadScore(score)
-      await hydrateSoundBank(summary)
-      return summary
+      return hydrateSoundBank(summary)
     },
+    loadSoundFont,
+    registerSoundFonts: (sources) => {
+      library.register(sources)
+    },
+    hasSoundFont: (id: string) => activeEngine.hasSoundFont(id),
+    unregisterSoundFont: async (id: string) => {
+      library.unregister(id)
+      await activeEngine.unregisterSoundFont(id)
+    },
+    listSoundFonts: () => activeEngine.listSoundFonts(),
     loadSoundFontFull: (bytes: Uint8Array) => activeEngine.loadSoundFontFull(bytes),
     clearSoundFontFull: () => activeEngine.clearSoundFontFull(),
     loadSoundFontSlot: (slot: SoundFontSlotTarget) => activeEngine.loadSoundFontSlot(slot),

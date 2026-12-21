@@ -8,8 +8,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use midistage_core::{
-    LoadSummary, MidiStageEngine, PlaybackScore, PlayheadSnapshot, RawMidiPacket, SampleZoneConfig,
-    SlotMemoryStats,
+    LoadSummary, MidiStageEngine, PlaybackScore, PlayheadSnapshot, RawMidiPacket,
+    RegisteredSoundFontInfo, SampleZoneConfig, SlotMemoryStats,
 };
 
 use crate::error::{CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiPortInfo, NativeMidiStatus};
@@ -67,6 +67,37 @@ enum AudioCommand {
     },
     GetSlotStats {
         reply: Sender<SlotMemoryStats>,
+    },
+    RegisterSoundFont {
+        id: String,
+        bytes: Vec<u8>,
+        reply: Sender<Result<RegisteredSoundFontInfo, NativeError>>,
+    },
+    RegisterSampleWav {
+        id: String,
+        bytes: Vec<u8>,
+        config: SampleZoneConfig,
+        should_replace: bool,
+        reply: Sender<Result<RegisteredSoundFontInfo, NativeError>>,
+    },
+    RegisterSamplePcm {
+        id: String,
+        pcm_i16: Vec<i16>,
+        channels: u16,
+        sample_rate: u32,
+        config: SampleZoneConfig,
+        should_replace: bool,
+        reply: Sender<Result<RegisteredSoundFontInfo, NativeError>>,
+    },
+    HasSoundFont {
+        id: String,
+        reply: Sender<bool>,
+    },
+    UnregisterSoundFont {
+        id: String,
+    },
+    ListSoundFonts {
+        reply: Sender<Vec<RegisteredSoundFontInfo>>,
     },
     Play,
     Pause,
@@ -398,6 +429,93 @@ impl NativeMidiStage {
         let (reply, rx) = bounded(1);
         self.audio_cmd_tx
             .send(AudioCommand::GetSlotStats { reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn register_soundfont_bytes(
+        &self,
+        id: String,
+        bytes: Vec<u8>,
+    ) -> Result<RegisteredSoundFontInfo, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::RegisterSoundFont { id, bytes, reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn register_soundfont_file(
+        &self,
+        id: String,
+        file_path: &Path,
+    ) -> Result<RegisteredSoundFontInfo, NativeError> {
+        let bytes = fs::read(file_path)?;
+        self.register_soundfont_bytes(id, bytes)
+    }
+
+    pub fn register_sample_wav(
+        &self,
+        id: String,
+        bytes: Vec<u8>,
+        config: SampleZoneConfig,
+        should_replace: bool,
+    ) -> Result<RegisteredSoundFontInfo, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::RegisterSampleWav {
+                id,
+                bytes,
+                config,
+                should_replace,
+                reply,
+            })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn register_sample_pcm(
+        &self,
+        id: String,
+        pcm_i16: Vec<i16>,
+        channels: u16,
+        sample_rate: u32,
+        config: SampleZoneConfig,
+        should_replace: bool,
+    ) -> Result<RegisteredSoundFontInfo, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::RegisterSamplePcm {
+                id,
+                pcm_i16,
+                channels,
+                sample_rate,
+                config,
+                should_replace,
+                reply,
+            })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn has_soundfont(&self, id: String) -> Result<bool, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::HasSoundFont { id, reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn unregister_soundfont(&self, id: String) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::UnregisterSoundFont { id })
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn list_soundfonts(&self) -> Result<Vec<RegisteredSoundFontInfo>, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::ListSoundFonts { reply })
             .map_err(|_| NativeError::ChannelClosed)?;
         rx.recv().map_err(|_| NativeError::ChannelClosed)
     }
@@ -881,6 +999,57 @@ fn process_audio_block(
             }
             AudioCommand::GetSlotStats { reply } => {
                 let _ = reply.send(engine.slot_memory_stats());
+            }
+            AudioCommand::RegisterSoundFont { id, bytes, reply } => {
+                let _ = reply.send(
+                    engine
+                        .register_soundfont(&id, &bytes)
+                        .map_err(NativeError::from),
+                );
+            }
+            AudioCommand::RegisterSampleWav {
+                id,
+                bytes,
+                config,
+                should_replace,
+                reply,
+            } => {
+                let _ = reply.send(
+                    engine
+                        .register_sample_wav(&id, &bytes, config, should_replace)
+                        .map_err(NativeError::from),
+                );
+            }
+            AudioCommand::RegisterSamplePcm {
+                id,
+                pcm_i16,
+                channels,
+                sample_rate,
+                config,
+                should_replace,
+                reply,
+            } => {
+                let _ = reply.send(
+                    engine
+                        .register_sample_pcm(
+                            &id,
+                            &pcm_i16,
+                            channels,
+                            sample_rate,
+                            config,
+                            should_replace,
+                        )
+                        .map_err(NativeError::from),
+                );
+            }
+            AudioCommand::HasSoundFont { id, reply } => {
+                let _ = reply.send(engine.has_soundfont(&id));
+            }
+            AudioCommand::UnregisterSoundFont { id } => {
+                engine.unregister_soundfont(&id);
+            }
+            AudioCommand::ListSoundFonts { reply } => {
+                let _ = reply.send(engine.list_soundfonts());
             }
             AudioCommand::Play => engine.play(),
             AudioCommand::Pause => engine.pause(),

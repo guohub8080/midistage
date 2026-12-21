@@ -21,6 +21,15 @@ export type {
   SoundBankCacheEntry,
   SoundBankCacheOptions,
 } from "./soundbank-cache.js"
+export {
+  createSoundFontLibrary,
+  SoundFontLibrary,
+} from "./soundfont-library.js"
+export type {
+  AssetUrlResolver,
+  SoundFontLibraryOptions,
+  SoundFontLibraryStats,
+} from "./soundfont-library.js"
 export { createWebPlayer } from "./web/index.js"
 export type * from "./types.js"
 
@@ -47,6 +56,8 @@ export async function createPlayer(options?: CreatePlayerOptions): Promise<Playe
         preferredOutputDevice: opts.preferredNativeOutputDevice,
         shouldEnableNativeMidi: shouldPreferNativeMidi,
         soundBankProvider: opts.soundBankProvider,
+        soundFontLibrary: opts.soundFontLibrary,
+        resolveAssetUrl: opts.resolveAssetUrl,
       })
     } catch (error: unknown) {
       const reason = toErrorMessage(error)

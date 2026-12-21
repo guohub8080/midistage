@@ -471,6 +471,228 @@ pub unsafe extern "C" fn ms_slot_stats_json(handle: *mut WasmHandle) -> i32 {
     h.set_result_json(&stats)
 }
 
+/// Registers a named `.sf2` SoundFont into the engine's shared deduplicating registry
+/// and writes `RegisteredSoundFontInfo` JSON to `ms_result_ptr` / `ms_result_len`.
+///
+/// # Safety
+/// `handle` must be valid, and pointer/len pairs must reference valid linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn ms_register_soundfont(
+    handle: *mut WasmHandle,
+    id_ptr: *const u8,
+    id_len: usize,
+    sf2_ptr: *const u8,
+    sf2_len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    if id_ptr.is_null() || id_len == 0 {
+        h.set_error("SoundFont id must not be empty");
+        return -1;
+    }
+    let Ok(id) = std::str::from_utf8(slice::from_raw_parts(id_ptr, id_len)) else {
+        h.set_error("SoundFont id must be valid UTF-8");
+        return -1;
+    };
+    let sf2_bytes = if sf2_ptr.is_null() || sf2_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(sf2_ptr, sf2_len)
+    };
+    match h.engine.register_soundfont(id, sf2_bytes) {
+        Ok(info) => h.set_result_json(&info),
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// Registers a named `.wav` Sampler instrument into the engine's shared registry.
+///
+/// # Safety
+/// `handle` must be valid, and pointer/len pairs must reference valid linear memory.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn ms_register_sample_wav(
+    handle: *mut WasmHandle,
+    id_ptr: *const u8,
+    id_len: usize,
+    should_replace: u32,
+    config_ptr: *const u8,
+    config_len: usize,
+    wav_ptr: *const u8,
+    wav_len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    if id_ptr.is_null() || id_len == 0 {
+        h.set_error("Sampler id must not be empty");
+        return -1;
+    }
+    let Ok(id) = std::str::from_utf8(slice::from_raw_parts(id_ptr, id_len)) else {
+        h.set_error("Sampler id must be valid UTF-8");
+        return -1;
+    };
+    let config: SampleZoneConfig = if config_ptr.is_null() || config_len == 0 {
+        SampleZoneConfig::default()
+    } else {
+        match serde_json::from_slice(slice::from_raw_parts(config_ptr, config_len)) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                h.set_error(&err.to_string());
+                return -1;
+            }
+        }
+    };
+    let wav_bytes = if wav_ptr.is_null() || wav_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(wav_ptr, wav_len)
+    };
+    match h
+        .engine
+        .register_sample_wav(id, wav_bytes, config, should_replace != 0)
+    {
+        Ok(info) => h.set_result_json(&info),
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// Registers a named interleaved little-endian `i16` PCM Sampler instrument into the shared registry.
+///
+/// # Safety
+/// `handle` must be valid, and pointer/len pairs must reference valid linear memory.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn ms_register_sample_pcm(
+    handle: *mut WasmHandle,
+    id_ptr: *const u8,
+    id_len: usize,
+    should_replace: u32,
+    sample_rate: u32,
+    channels: u32,
+    config_ptr: *const u8,
+    config_len: usize,
+    pcm_ptr: *const u8,
+    pcm_byte_len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    if id_ptr.is_null() || id_len == 0 {
+        h.set_error("Sampler id must not be empty");
+        return -1;
+    }
+    let Ok(id) = std::str::from_utf8(slice::from_raw_parts(id_ptr, id_len)) else {
+        h.set_error("Sampler id must be valid UTF-8");
+        return -1;
+    };
+    let config: SampleZoneConfig = if config_ptr.is_null() || config_len == 0 {
+        SampleZoneConfig::default()
+    } else {
+        match serde_json::from_slice(slice::from_raw_parts(config_ptr, config_len)) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                h.set_error(&err.to_string());
+                return -1;
+            }
+        }
+    };
+    let raw_bytes = if pcm_ptr.is_null() || pcm_byte_len < 2 {
+        &[]
+    } else {
+        slice::from_raw_parts(pcm_ptr, pcm_byte_len)
+    };
+    let mut pcm_i16 = Vec::with_capacity(raw_bytes.len() / 2);
+    for chunk in raw_bytes.chunks_exact(2) {
+        pcm_i16.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    match h.engine.register_sample_pcm(
+        id,
+        &pcm_i16,
+        channels.clamp(1, 8) as u16,
+        sample_rate,
+        config,
+        should_replace != 0,
+    ) {
+        Ok(info) => h.set_result_json(&info),
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// Returns `1` if `id` is currently registered in the shared registry, `0` otherwise.
+///
+/// # Safety
+/// `handle` must be valid, and `(id_ptr, id_len)` must reference valid UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ms_has_soundfont(
+    handle: *const WasmHandle,
+    id_ptr: *const u8,
+    id_len: usize,
+) -> i32 {
+    let Some(h) = handle.as_ref() else {
+        return 0;
+    };
+    if id_ptr.is_null() || id_len == 0 {
+        return 0;
+    }
+    let Ok(id) = std::str::from_utf8(slice::from_raw_parts(id_ptr, id_len)) else {
+        return 0;
+    };
+    if h.engine.has_soundfont(id) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Unregisters a named SoundFont or Sampler from the shared registry.
+///
+/// # Safety
+/// `handle` must be valid, and `(id_ptr, id_len)` must reference valid UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ms_unregister_soundfont(
+    handle: *mut WasmHandle,
+    id_ptr: *const u8,
+    id_len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    if id_ptr.is_null() || id_len == 0 {
+        return 0;
+    }
+    let Ok(id) = std::str::from_utf8(slice::from_raw_parts(id_ptr, id_len)) else {
+        h.set_error("SoundFont id must be valid UTF-8");
+        return -1;
+    };
+    h.engine.unregister_soundfont(id);
+    h.clear_error();
+    0
+}
+
+/// Serializes `Vec<RegisteredSoundFontInfo>` JSON into `ms_result_ptr` / `ms_result_len`.
+///
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_list_soundfonts_json(handle: *mut WasmHandle) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let list = h.engine.list_soundfonts();
+    h.set_result_json(&list)
+}
+
 /// # Safety
 /// `handle` must be valid.
 #[no_mangle]

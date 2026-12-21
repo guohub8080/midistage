@@ -4,6 +4,7 @@ pub mod error;
 pub mod meter;
 pub mod midi_parser;
 pub mod model;
+pub mod registry;
 pub mod sampler;
 pub mod synth;
 pub mod tempo;
@@ -18,6 +19,9 @@ pub use model::{
     PlayheadSnapshot, RawMidiPacket, RequiredProgram, ScoreControlEvent, ScoreControlKind,
     ScoreNote, ScoreTrack, SlotMemoryStats, TempoCurveKind, TempoPoint, TimeSignaturePoint,
     TimelineEvent, TimelineEventKind, TrackSummary, DRUM_BANK, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
+};
+pub use registry::{
+    parse_soundfont_tag, RegisteredInstrument, RegisteredSoundFontInfo, SharedSoundFontRegistry,
 };
 pub use sampler::{
     parse_wav_pcm, DecodedWav, SampleLoopMode, SampleZone, SampleZoneConfig, SamplerInstrument,

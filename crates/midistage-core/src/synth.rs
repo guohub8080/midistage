@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use crate::error::MidistageError;
 use crate::model::{
     LoadedSlotKey, MetronomeAccent, SlotMemoryStats, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
 };
+use crate::registry::{RegisteredInstrument, SharedSoundFontRegistry};
 use crate::sampler::{SampleZone, SamplerInstrument};
 
 const FALLBACK_MAX_VOICES: usize = 64;
@@ -419,13 +420,15 @@ fn render_drum_sample(voice: &mut FallbackVoice, inv_sr: f32) -> f32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum VoiceTarget {
     None,
     Fallback,
     FullBank,
     Slot(u64),
     SampleSlot(u64),
+    NamedSf2(String),
+    NamedSampler(String),
 }
 
 struct InstrumentSlot {
@@ -446,12 +449,25 @@ struct SampleInstrumentSlot {
     instrument: SamplerInstrument,
 }
 
+enum NamedSynthInstance {
+    Sf2 {
+        sha256: String,
+        synth: Box<Synthesizer>,
+    },
+    Sampler {
+        sha256: String,
+        instrument: Box<SamplerInstrument>,
+    },
+}
+
 pub struct SlottedSynthRouter {
     sample_rate: u32,
     fallback: FallbackSynth,
     full_bank: Option<Synthesizer>,
     slots: Vec<InstrumentSlot>,
     sample_slots: Vec<SampleInstrumentSlot>,
+    registry: SharedSoundFontRegistry,
+    named_instances: BTreeMap<String, NamedSynthInstance>,
     next_slot_id: u64,
     access_clock: u64,
     max_slot_count: usize,
@@ -460,7 +476,7 @@ pub struct SlottedSynthRouter {
     pinned_programs: BTreeSet<(u16, u8)>,
     channel_bank: [u16; MIDI_CHANNEL_COUNT],
     channel_program: [u8; MIDI_CHANNEL_COUNT],
-    active_targets: [[VoiceTarget; 128]; MIDI_CHANNEL_COUNT],
+    active_targets: Vec<Vec<VoiceTarget>>,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
 }
@@ -476,6 +492,8 @@ impl SlottedSynthRouter {
             full_bank: None,
             slots: Vec::new(),
             sample_slots: Vec::new(),
+            registry: SharedSoundFontRegistry::new(),
+            named_instances: BTreeMap::new(),
             next_slot_id: 1,
             access_clock: 1,
             max_slot_count: DEFAULT_MAX_SLOT_COUNT,
@@ -484,10 +502,114 @@ impl SlottedSynthRouter {
             pinned_programs: BTreeSet::new(),
             channel_bank: [0; MIDI_CHANNEL_COUNT],
             channel_program: [0; MIDI_CHANNEL_COUNT],
-            active_targets: [[VoiceTarget::None; 128]; MIDI_CHANNEL_COUNT],
+            active_targets: vec![vec![VoiceTarget::None; 128]; MIDI_CHANNEL_COUNT],
             scratch_l: Vec::with_capacity(512),
             scratch_r: Vec::with_capacity(512),
         })
+    }
+
+    pub fn registry(&self) -> &SharedSoundFontRegistry {
+        &self.registry
+    }
+
+    pub fn set_shared_registry(&mut self, registry: SharedSoundFontRegistry) {
+        self.registry = registry;
+        self.named_instances.clear();
+    }
+
+    pub fn evict_named_instance(&mut self, id: &str) {
+        self.named_instances.remove(id.trim());
+    }
+
+    /// Ensures a lightweight synthesizer instance exists for a named registry entry,
+    /// sharing the underlying `Arc<SoundFont>` memory with zero duplicate PCM copies.
+    fn ensure_named_instance(&mut self, id: &str) -> Option<&mut NamedSynthInstance> {
+        let trimmed = id.trim();
+        let entry = self.registry.get(trimmed)?;
+        let needs_rebuild = match self.named_instances.get(trimmed) {
+            None => true,
+            Some(NamedSynthInstance::Sf2 { sha256, .. }) => match &entry {
+                RegisteredInstrument::SoundFont { sha256: h, .. } => sha256 != h,
+                RegisteredInstrument::Sampler { .. } => true,
+            },
+            Some(NamedSynthInstance::Sampler { sha256, .. }) => match &entry {
+                RegisteredInstrument::Sampler { sha256: h, .. } => sha256 != h,
+                RegisteredInstrument::SoundFont { .. } => true,
+            },
+        };
+
+        if needs_rebuild {
+            let instance = match entry {
+                RegisteredInstrument::SoundFont {
+                    sound_font, sha256, ..
+                } => {
+                    let settings = SynthesizerSettings::new(self.sample_rate as i32);
+                    let synth = Box::new(Synthesizer::new(&sound_font, &settings).ok()?);
+                    NamedSynthInstance::Sf2 { sha256, synth }
+                }
+                RegisteredInstrument::Sampler { zones, sha256, .. } => {
+                    let instrument = Box::new(SamplerInstrument::new(
+                        self.sample_rate,
+                        (*zones).clone(),
+                    ));
+                    NamedSynthInstance::Sampler { sha256, instrument }
+                }
+            };
+            self.named_instances.insert(trimmed.to_owned(), instance);
+        }
+
+        self.named_instances.get_mut(trimmed)
+    }
+
+    /// Dispatches a NoteOn targeting an explicit track-declared `sound_font_id` when registered,
+    /// otherwise seamlessly falling back to the standard `(bank, program)` / full-bank / 0 KB hierarchy.
+    pub fn note_on_named(
+        &mut self,
+        sound_font_id: Option<&str>,
+        channel: u8,
+        bank: u16,
+        program: u8,
+        key: u8,
+        velocity: u8,
+    ) {
+        let Some(sf_id) = sound_font_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.note_on(channel, bank, program, key, velocity);
+            return;
+        };
+        if velocity == 0 {
+            self.note_off(channel, key);
+            return;
+        }
+        let ch = usize::from(channel & 0x0F);
+        let k = usize::from(key & 0x7F);
+        if self.active_targets[ch][k] != VoiceTarget::None {
+            self.note_off(channel, key);
+        }
+
+        let target_kind = match self.ensure_named_instance(sf_id) {
+            Some(NamedSynthInstance::Sf2 { synth, .. }) => {
+                let bank_msb = ((bank >> 7) & 0x7F) as i32;
+                let bank_lsb = (bank & 0x7F) as i32;
+                synth.process_midi_message(ch as i32, 0xB0, 0, bank_msb);
+                synth.process_midi_message(ch as i32, 0xB0, 32, bank_lsb);
+                synth.process_midi_message(ch as i32, 0xC0, i32::from(program & 0x7F), 0);
+                synth.process_midi_message(ch as i32, 0x90, k as i32, i32::from(velocity & 0x7F));
+                Some(VoiceTarget::NamedSf2(sf_id.to_owned()))
+            }
+            Some(NamedSynthInstance::Sampler { instrument, .. }) => {
+                instrument.note_on(channel, key, velocity);
+                Some(VoiceTarget::NamedSampler(sf_id.to_owned()))
+            }
+            None => None,
+        };
+
+        if let Some(target) = target_kind {
+            self.active_targets[ch][k] = target;
+            return;
+        }
+
+        // Named SoundFont not yet loaded: fall back cleanly (0 KB or default bank) so playback never stalls.
+        self.note_on(channel, bank, program, key, velocity);
     }
 
     pub fn load_full_soundfont(&mut self, sf2_bytes: &[u8]) -> Result<usize, MidistageError> {
@@ -840,8 +962,7 @@ impl SynthBackend for SlottedSynthRouter {
     fn note_off(&mut self, channel: u8, key: u8) {
         let ch = usize::from(channel & 0x0F);
         let k = usize::from(key & 0x7F);
-        let target = self.active_targets[ch][k];
-        self.active_targets[ch][k] = VoiceTarget::None;
+        let target = std::mem::replace(&mut self.active_targets[ch][k], VoiceTarget::None);
 
         match target {
             VoiceTarget::None => {
@@ -867,6 +988,19 @@ impl SynthBackend for SlottedSynthRouter {
                     slot.instrument.note_off(channel, key);
                 }
             }
+            VoiceTarget::NamedSf2(id) => {
+                if let Some(NamedSynthInstance::Sf2 { synth, .. }) = self.named_instances.get_mut(&id)
+                {
+                    synth.process_midi_message(ch as i32, 0x80, k as i32, 0);
+                }
+            }
+            VoiceTarget::NamedSampler(id) => {
+                if let Some(NamedSynthInstance::Sampler { instrument, .. }) =
+                    self.named_instances.get_mut(&id)
+                {
+                    instrument.note_off(channel, key);
+                }
+            }
         }
     }
 
@@ -879,13 +1013,23 @@ impl SynthBackend for SlottedSynthRouter {
         if let Some(full) = self.full_bank.as_mut() {
             full.process_midi_message(ch, 0xB0, cc, val);
         }
-        // Broadcast non-bank CCs to mounted single-instrument slots and sampler slots.
+        // Broadcast non-bank CCs to mounted single-instrument slots, sampler slots, and named instances.
         if controller != 0 && controller != 32 {
             for slot in &mut self.slots {
                 slot.synth.process_midi_message(ch, 0xB0, cc, val);
             }
             for sample_slot in &mut self.sample_slots {
                 sample_slot.instrument.control_change(channel, controller, value);
+            }
+            for named in self.named_instances.values_mut() {
+                match named {
+                    NamedSynthInstance::Sf2 { synth, .. } => {
+                        synth.process_midi_message(ch, 0xB0, cc, val);
+                    }
+                    NamedSynthInstance::Sampler { instrument, .. } => {
+                        instrument.control_change(channel, controller, value);
+                    }
+                }
             }
         }
     }
@@ -918,10 +1062,22 @@ impl SynthBackend for SlottedSynthRouter {
         for sample_slot in &mut self.sample_slots {
             sample_slot.instrument.pitch_bend(channel, value_14bit);
         }
+        for named in self.named_instances.values_mut() {
+            match named {
+                NamedSynthInstance::Sf2 { synth, .. } => {
+                    synth.process_midi_message(ch, 0xE0, lsb, msb);
+                }
+                NamedSynthInstance::Sampler { instrument, .. } => {
+                    instrument.pitch_bend(channel, value_14bit);
+                }
+            }
+        }
     }
 
     fn all_notes_off(&mut self, immediate: bool) {
-        self.active_targets = [[VoiceTarget::None; 128]; MIDI_CHANNEL_COUNT];
+        for ch_targets in &mut self.active_targets {
+            ch_targets.fill(VoiceTarget::None);
+        }
         self.fallback.all_notes_off(immediate);
         if let Some(full) = self.full_bank.as_mut() {
             full.note_off_all(immediate);
@@ -931,6 +1087,14 @@ impl SynthBackend for SlottedSynthRouter {
         }
         for sample_slot in &mut self.sample_slots {
             sample_slot.instrument.all_notes_off(immediate);
+        }
+        for named in self.named_instances.values_mut() {
+            match named {
+                NamedSynthInstance::Sf2 { synth, .. } => synth.note_off_all(immediate),
+                NamedSynthInstance::Sampler { instrument, .. } => {
+                    instrument.all_notes_off(immediate);
+                }
+            }
         }
     }
 
@@ -954,7 +1118,17 @@ impl SynthBackend for SlottedSynthRouter {
                 .render_add(&mut left[..frames], &mut right[..frames]);
         }
 
-        let needs_scratch = self.full_bank.is_some() || !self.slots.is_empty();
+        let has_named_sf2 = self
+            .named_instances
+            .values()
+            .any(|n| matches!(n, NamedSynthInstance::Sf2 { .. }));
+        for named in self.named_instances.values_mut() {
+            if let NamedSynthInstance::Sampler { instrument, .. } = named {
+                instrument.render_add(&mut left[..frames], &mut right[..frames]);
+            }
+        }
+
+        let needs_scratch = self.full_bank.is_some() || !self.slots.is_empty() || has_named_sf2;
         if needs_scratch {
             self.ensure_scratch(frames);
 
@@ -977,6 +1151,18 @@ impl SynthBackend for SlottedSynthRouter {
                     right[idx] += sr[idx];
                 }
             }
+
+            for named in self.named_instances.values_mut() {
+                if let NamedSynthInstance::Sf2 { synth, .. } = named {
+                    let sl = &mut self.scratch_l[..frames];
+                    let sr = &mut self.scratch_r[..frames];
+                    synth.render(sl, sr);
+                    for idx in 0..frames {
+                        left[idx] += sl[idx];
+                        right[idx] += sr[idx];
+                    }
+                }
+            }
         }
 
         // Sanitize non-finite samples and soft-clamp extreme peaks to prevent audio graph corruption.
@@ -991,9 +1177,17 @@ impl SynthBackend for SlottedSynthRouter {
         for sample_slot in &self.sample_slots {
             count += sample_slot.instrument.active_voice_count();
         }
+        for named in self.named_instances.values() {
+            if let NamedSynthInstance::Sampler { instrument, .. } = named {
+                count += instrument.active_voice_count();
+            }
+        }
         for ch_targets in &self.active_targets {
-            for &target in ch_targets {
-                if matches!(target, VoiceTarget::FullBank | VoiceTarget::Slot(_)) {
+            for target in ch_targets {
+                if matches!(
+                    target,
+                    VoiceTarget::FullBank | VoiceTarget::Slot(_) | VoiceTarget::NamedSf2(_)
+                ) {
                     count += 1;
                 }
             }

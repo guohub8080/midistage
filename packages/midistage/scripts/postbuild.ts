@@ -46,4 +46,21 @@ for (const bundlePath of [webBundlePath, workletBundlePath]) {
   }
 }
 
-console.log("[midistage postbuild] Pure Packaging checks passed (zero @tauri-apps, zero SAB)")
+// 3. Enforce ExPubBook static WASM URL compatibility on dist/web.js
+//    (expub-suitekit buildStandalone rewrites `new URL("./wasm/midistage_wasm.wasm", import.meta.url)`).
+const webSource = fs.readFileSync(webBundlePath, "utf8")
+const hasDoubleQuotedWasm = webSource.includes(
+  'new URL("./wasm/midistage_wasm.wasm", import.meta.url)',
+)
+const hasSingleQuotedWasm = webSource.includes(
+  "new URL('./wasm/midistage_wasm.wasm', import.meta.url)",
+)
+if (!hasDoubleQuotedWasm && !hasSingleQuotedWasm) {
+  throw new Error(
+    "EXPUB-BOOK COMPAT VIOLATION: dist/web.js must preserve static `new URL(\"./wasm/midistage_wasm.wasm\", import.meta.url)`",
+  )
+}
+
+console.log(
+  "[midistage postbuild] Pure Packaging & ExPubBook checks passed (zero @tauri-apps, zero SAB, inline worklet + static WASM URL)",
+)

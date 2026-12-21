@@ -31,6 +31,28 @@ interface RawWasmExports {
     pcmByteLen: number,
   ) => number
   ms_unload_sample_slot: (handle: number, bank: number, program: number) => number
+  ms_register_soundfont: (
+    handle: number,
+    idPtr: number,
+    idLen: number,
+    sf2Ptr: number,
+    sf2Len: number,
+  ) => number
+  ms_register_sample_pcm: (
+    handle: number,
+    idPtr: number,
+    idLen: number,
+    shouldReplace: number,
+    sampleRate: number,
+    channels: number,
+    configPtr: number,
+    configLen: number,
+    pcmPtr: number,
+    pcmByteLen: number,
+  ) => number
+  ms_has_soundfont: (handle: number, idPtr: number, idLen: number) => number
+  ms_unregister_soundfont: (handle: number, idPtr: number, idLen: number) => number
+  ms_list_soundfonts_json: (handle: number) => number
   ms_set_transpose: (handle: number, semitones: number) => number
   ms_set_emit_external_midi: (handle: number, isEnabled: number) => number
   ms_play: (handle: number) => number
@@ -198,6 +220,122 @@ describe("compiled midistage_wasm.wasm end-to-end", () => {
       }
       expect(samplerPeak).toBeGreaterThan(0.01)
       expect(wasm.ms_unload_sample_slot(handle, 0, 0)).toBe(0)
+    } finally {
+      wasm.ms_destroy(handle)
+    }
+  })
+
+  it("supports named SoundFont/Sampler registry IDs and mixes them per-track in compiled WASM", async () => {
+    const testDir = path.dirname(fileURLToPath(import.meta.url))
+    const wasmPath = path.resolve(testDir, "..", "dist", "wasm", "midistage_wasm.wasm")
+    const wasmBytes = fs.readFileSync(wasmPath)
+    const instantiated = await WebAssembly.instantiate(wasmBytes, {})
+    const wasm = instantiated.instance.exports as unknown as RawWasmExports
+
+    const handle = wasm.ms_create(48_000)
+    expect(handle).toBeGreaterThan(0)
+
+    const encoder = new TextEncoder()
+    const decoder = new TextDecoder()
+
+    const writeBytes = (bytes: Uint8Array): { ptr: number; len: number } => {
+      const ptr = wasm.ms_alloc(bytes.byteLength)
+      new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes)
+      return { ptr, len: bytes.byteLength }
+    }
+
+    try {
+      // 1. Register a named sampler ("guohub/guzheng-solo") into the shared WASM registry.
+      const idBytes = encoder.encode("guohub/guzheng-solo")
+      const cfgBytes = encoder.encode(
+        JSON.stringify({ rootPitch: 60, loopMode: "sustain_loop", loopStart: 64, loopEnd: 2300 }),
+      )
+      const pcmI16 = new Int16Array(2400)
+      for (let i = 0; i < pcmI16.length; i += 1) {
+        pcmI16[i] = Math.round(Math.sin((i * 2 * Math.PI * 392.0) / 48_000) * 26_000)
+      }
+      const idMem = writeBytes(idBytes)
+      const cfgMem = writeBytes(cfgBytes)
+      const pcmMem = writeBytes(new Uint8Array(pcmI16.buffer))
+
+      const regRc = wasm.ms_register_sample_pcm(
+        handle,
+        idMem.ptr,
+        idMem.len,
+        1,
+        48_000,
+        1,
+        cfgMem.ptr,
+        cfgMem.len,
+        pcmMem.ptr,
+        pcmMem.len,
+      )
+      wasm.ms_free(pcmMem.ptr, pcmMem.len)
+      wasm.ms_free(cfgMem.ptr, cfgMem.len)
+      expect(regRc).toBe(0)
+
+      expect(wasm.ms_has_soundfont(handle, idMem.ptr, idMem.len)).toBe(1)
+
+      expect(wasm.ms_list_soundfonts_json(handle)).toBe(0)
+      const listJson = decoder.decode(
+        new Uint8Array(wasm.memory.buffer, wasm.ms_result_ptr(handle), wasm.ms_result_len(handle)),
+      )
+      const list = JSON.parse(listJson) as Array<{ id: string; kind: string }>
+      expect(list.some((item) => item.id === "guohub/guzheng-solo" && item.kind === "sampler")).toBe(
+        true,
+      )
+
+      // 2. Load a score referencing both the registered sampler ID and an unregistered SF2 ID.
+      const scoreJson = JSON.stringify({
+        ppqn: 480,
+        timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }],
+        tempoEvents: [{ tick: 0, bpm: 120, curve: "step" }],
+        tracks: [
+          {
+            id: "t-guzheng",
+            name: "Guzheng",
+            defaultChannel: 0,
+            soundFontId: "guohub/guzheng-solo",
+            notes: [{ startTick: 0, durationTicks: 480, pitch: 64, velocity: 100 }],
+          },
+          {
+            id: "t-piano",
+            name: "Piano",
+            defaultChannel: 1,
+            soundFontId: "guohub/missing-piano",
+            notes: [{ startTick: 0, durationTicks: 480, pitch: 60, velocity: 100 }],
+          },
+        ],
+      })
+      const scoreMem = writeBytes(encoder.encode(scoreJson))
+      const loadRc = wasm.ms_load_score_json(handle, scoreMem.ptr, scoreMem.len)
+      wasm.ms_free(scoreMem.ptr, scoreMem.len)
+      expect(loadRc).toBe(0)
+
+      const summaryJson = decoder.decode(
+        new Uint8Array(wasm.memory.buffer, wasm.ms_result_ptr(handle), wasm.ms_result_len(handle)),
+      )
+      const summary = JSON.parse(summaryJson) as {
+        requiredSoundFonts: string[]
+        missingSoundFonts: string[]
+      }
+      expect(summary.requiredSoundFonts).toEqual(["guohub/guzheng-solo", "guohub/missing-piano"])
+      expect(summary.missingSoundFonts).toEqual(["guohub/missing-piano"])
+
+      // 3. Render audio and confirm finite audible PCM.
+      expect(wasm.ms_play(handle)).toBe(0)
+      expect(wasm.ms_render(handle, 256)).toBe(0)
+      const left = new Float32Array(wasm.memory.buffer, wasm.ms_left_ptr(handle), 256)
+      let peak = 0
+      for (let i = 0; i < 256; i += 1) {
+        peak = Math.max(peak, Math.abs(defaultTo(left[i], 0)))
+      }
+      expect(peak).toBeGreaterThan(0.01)
+
+      // 4. Unregister named sampler cleanly.
+      expect(wasm.ms_unregister_soundfont(handle, idMem.ptr, idMem.len)).toBe(0)
+      expect(wasm.ms_has_soundfont(handle, idMem.ptr, idMem.len)).toBe(0)
+      wasm.ms_free(idMem.ptr, idMem.len)
     } finally {
       wasm.ms_destroy(handle)
     }

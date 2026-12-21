@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest"
 
 import {
   createPlayer,
+  createSoundFontLibrary,
   isTauriRuntime,
   MemorySoundBankCache,
   SplitManifestSoundBankProvider,
@@ -252,6 +253,122 @@ describe("midistage runtime and capability fallback", () => {
     expect(await cache.get("c")).toBeDefined()
     expect(await cache.get("b")).toBeUndefined()
     expect(cache.getTotalBytes()).toBe(10)
+  })
+
+  it("registers named SoundFont & Sampler IDs, auto-hydrates tracks on loadScore, and shares across players", async () => {
+    let cdnFetchCount = 0
+    const cache = new MemorySoundBankCache({ maxBytes: 1024 * 1024 })
+    const resolvedInputs: string[] = []
+
+    const mockFetch = async (input: string | URL | Request): Promise<Response> => {
+      const url = String(input)
+      cdnFetchCount += 1
+      if (url.startsWith("blob:")) {
+        return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46, 9, 9]), { status: 200 })
+      }
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4]), { status: 200 })
+    }
+
+    const sharedLibrary = createSoundFontLibrary({
+      cache,
+      fetcher: mockFetch as typeof fetch,
+      resolveAssetUrl: (input) => {
+        const raw = input instanceof URL ? input.toString() : input
+        resolvedInputs.push(raw)
+        if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("blob:")) {
+          return raw
+        }
+        return `https://book.example.com/books/demo/${raw.replace(/^\.?\//, "")}`
+      },
+      sources: [
+        {
+          id: "guohub/steinway-d",
+          url: "./assets/steinway.sf2",
+          sha256: "aaaa000000000000000000000000000000000000000000000000000000000001",
+        },
+        {
+          id: "guohub/guzheng-solo",
+          kind: "sample",
+          pcm: new Int16Array([0, 12000, -12000, 0]),
+          sampleRate: 48_000,
+          channels: 1,
+          sampleConfig: { rootPitch: 60 },
+        },
+      ],
+    })
+
+    const player1 = await createWebPlayer({ soundFontLibrary: sharedLibrary })
+    const player2 = await createWebPlayer({ soundFontLibrary: sharedLibrary })
+
+    const mixedScore: PlaybackScore = {
+      ppqn: 480,
+      timeSignatures: [{ tick: 0, numerator: 4, denominator: 4 }],
+      tempoEvents: [{ tick: 0, bpm: 120, curve: "step" }],
+      tracks: [
+        {
+          id: "piano-track",
+          name: "Piano",
+          defaultChannel: 0,
+          soundFontId: "guohub/steinway-d",
+          notes: [{ startTick: 0, durationTicks: 480, pitch: 60, velocity: 100 }],
+        },
+        {
+          id: "guzheng-track",
+          name: "Guzheng",
+          defaultChannel: 1,
+          soundFontId: "guohub/guzheng-solo",
+          notes: [{ startTick: 0, durationTicks: 480, pitch: 67, velocity: 95 }],
+        },
+        {
+          id: "unregistered-track",
+          name: "Fallback",
+          defaultChannel: 2,
+          soundFontId: "vendor/not-loaded-yet",
+          notes: [{ startTick: 0, durationTicks: 480, pitch: 72, velocity: 90 }],
+        },
+      ],
+    }
+
+    // Player 1 auto-hydrates both the named SF2 (via resolveAssetUrl) and the named Sampler!
+    const summary1 = await player1.loadScore(mixedScore)
+    expect(summary1.requiredSoundFonts).toEqual([
+      "guohub/guzheng-solo",
+      "guohub/steinway-d",
+      "vendor/not-loaded-yet",
+    ])
+    expect(summary1.missingSoundFonts).toEqual(["vendor/not-loaded-yet"])
+    expect(await player1.hasSoundFont("guohub/steinway-d")).toBe(true)
+    expect(await player1.hasSoundFont("guohub/guzheng-solo")).toBe(true)
+    expect(cdnFetchCount).toBe(1)
+    expect(resolvedInputs).toContain("./assets/steinway.sf2")
+
+    // Player 2 shares the same SoundFontLibrary -> zero additional network fetches!
+    const summary2 = await player2.loadScore(mixedScore)
+    expect(summary2.missingSoundFonts).toEqual(["vendor/not-loaded-yet"])
+    expect(cdnFetchCount).toBe(1)
+    expect(sharedLibrary.getStats().cacheHits).toBeGreaterThanOrEqual(1)
+
+    // ExPubBook encrypted asset safety: blob: URLs must NEVER be persisted into SoundBankCache.
+    await player1.loadSoundFont({
+      id: "book/encrypted-harp",
+      url: "blob:https://book.example.com/ephemeral-decrypted-harp",
+      sha256: "bbbb000000000000000000000000000000000000000000000000000000000002",
+    })
+    expect(await player1.hasSoundFont("book/encrypted-harp")).toBe(true)
+    expect(await cache.get("sha256:bbbb000000000000000000000000000000000000000000000000000000000002")).toBeUndefined()
+
+    const listed = await player1.listSoundFonts()
+    expect(listed.map((item) => item.id).sort()).toEqual([
+      "book/encrypted-harp",
+      "guohub/guzheng-solo",
+      "guohub/steinway-d",
+    ])
+
+    await player1.unregisterSoundFont("guohub/guzheng-solo")
+    expect(await player1.hasSoundFont("guohub/guzheng-solo")).toBe(false)
+
+    await player1.dispose()
+    await player2.dispose()
   })
 
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {

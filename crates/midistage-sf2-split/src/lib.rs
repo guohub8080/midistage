@@ -359,6 +359,7 @@ mod tests {
         let mut engine = MidiStageEngine::new(48_000).unwrap();
         let score = PlaybackScore {
             ppqn: 480,
+            default_sound_font_id: None,
             time_signatures: vec![],
             tempo_events: vec![],
             tracks: vec![
@@ -368,6 +369,7 @@ mod tests {
                     default_channel: 0,
                     default_bank: 0,
                     default_program: 0,
+                    sound_font_id: None,
                     notes: vec![ScoreNote {
                         start_tick: 0,
                         duration_ticks: 480,
@@ -385,6 +387,7 @@ mod tests {
                     default_channel: 1,
                     default_bank: 0,
                     default_program: 40,
+                    sound_font_id: None,
                     notes: vec![ScoreNote {
                         start_tick: 0,
                         duration_ticks: 480,

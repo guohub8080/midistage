@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 
@@ -9,6 +9,7 @@ use crate::model::{
     TimeSignaturePoint, TimelineEvent, TimelineEventKind, TrackSummary, DRUM_BANK, DRUM_CHANNEL,
     MIDI_CHANNEL_COUNT,
 };
+use crate::registry::parse_soundfont_tag;
 use crate::tempo::TempoMap;
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,7 @@ pub struct ParsedSequence {
     pub events: Vec<TimelineEvent>,
     pub tracks: Vec<TrackSummary>,
     pub required_programs: Vec<RequiredProgram>,
+    pub required_sound_fonts: Vec<String>,
 }
 
 impl ParsedSequence {
@@ -30,6 +32,8 @@ impl ParsedSequence {
             duration_seconds: self.tempo_map.tick_to_seconds(self.duration_ticks as f64),
             tracks: self.tracks.clone(),
             required_programs: self.required_programs.clone(),
+            required_sound_fonts: self.required_sound_fonts.clone(),
+            missing_sound_fonts: Vec::new(),
         }
     }
 }
@@ -58,6 +62,7 @@ pub fn parse_smf(bytes: &[u8]) -> Result<ParsedSequence, MidistageError> {
     for (track_index, track) in smf.tracks.iter().enumerate() {
         let mut abs_tick = 0_u64;
         let mut track_name = String::new();
+        let mut sound_font_id: Option<String> = None;
         let mut channel_mask = 0_u16;
         let mut note_count = 0_usize;
 
@@ -88,8 +93,20 @@ pub fn parse_smf(bytes: &[u8]) -> Result<ParsedSequence, MidistageError> {
                             custom_bar_ticks: None,
                         });
                     }
-                    MetaMessage::TrackName(raw_name) if track_name.is_empty() => {
-                        track_name = String::from_utf8_lossy(raw_name).trim().to_owned();
+                    MetaMessage::TrackName(raw_name) => {
+                        let text = String::from_utf8_lossy(raw_name).trim().to_owned();
+                        if track_name.is_empty() {
+                            track_name = text.clone();
+                        }
+                        if sound_font_id.is_none() {
+                            sound_font_id = parse_soundfont_tag(&text);
+                        }
+                    }
+                    MetaMessage::InstrumentName(raw_text) | MetaMessage::Text(raw_text)
+                        if sound_font_id.is_none() =>
+                    {
+                        let text = String::from_utf8_lossy(raw_text);
+                        sound_font_id = parse_soundfont_tag(&text);
                     }
                     _ => {}
                 },
@@ -174,11 +191,13 @@ pub fn parse_smf(bytes: &[u8]) -> Result<ParsedSequence, MidistageError> {
             note_count,
             is_muted: false,
             is_solo: false,
+            sound_font_id,
         });
     }
 
     sort_events(&mut events);
     let required_programs = extract_required_programs(&events);
+    let required_sound_fonts = collect_required_sound_fonts(&tracks);
     let tempo_map = TempoMap::from_points(ppqn, &tempo_points);
     let time_sig_map = TimeSigMap::from_points(ppqn, &time_sig_points);
 
@@ -190,6 +209,7 @@ pub fn parse_smf(bytes: &[u8]) -> Result<ParsedSequence, MidistageError> {
         events,
         tracks,
         required_programs,
+        required_sound_fonts,
     })
 }
 
@@ -322,6 +342,14 @@ pub fn build_from_score(score: &PlaybackScore) -> Result<ParsedSequence, Midista
             format!("Track {}", track_index + 1)
         };
 
+        let effective_sf_id = track
+            .sound_font_id
+            .as_deref()
+            .or(score.default_sound_font_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         tracks.push(TrackSummary {
             track_index,
             name: display_name,
@@ -329,11 +357,13 @@ pub fn build_from_score(score: &PlaybackScore) -> Result<ParsedSequence, Midista
             note_count,
             is_muted: false,
             is_solo: false,
+            sound_font_id: effective_sf_id,
         });
     }
 
     sort_events(&mut events);
     let required_programs = extract_required_programs(&events);
+    let required_sound_fonts = collect_required_sound_fonts(&tracks);
     let tempo_map = TempoMap::from_points(score.ppqn, &score.tempo_events);
     let time_sig_map = TimeSigMap::from_points(score.ppqn, &score.time_signatures);
 
@@ -345,7 +375,20 @@ pub fn build_from_score(score: &PlaybackScore) -> Result<ParsedSequence, Midista
         events,
         tracks,
         required_programs,
+        required_sound_fonts,
     })
+}
+
+fn collect_required_sound_fonts(tracks: &[TrackSummary]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for track in tracks {
+        if let Some(ref id) = track.sound_font_id {
+            if !id.trim().is_empty() {
+                set.insert(id.trim().to_owned());
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 fn sort_events(events: &mut [TimelineEvent]) {

@@ -3,6 +3,8 @@ import { isNil, isNotNil } from "es-toolkit/predicate"
 
 import { isTauriRuntime, toErrorMessage } from "../runtime.js"
 import { NullSoundBankProvider } from "../soundbank.js"
+import { createSoundFontLibrary } from "../soundfont-library.js"
+import type { SoundFontLibrary } from "../soundfont-library.js"
 import type {
   BarBeatTarget,
   CapabilityAttempt,
@@ -16,11 +18,13 @@ import type {
   PlayerClient,
   PlayheadListener,
   PlayheadSnapshot,
+  RegisteredSoundFontInfo,
   SampleZoneLoadOptions,
   SlotBudgetOptions,
   SlotMemoryStats,
   SoundBankProvider,
   SoundFontSlotTarget,
+  SoundFontSource,
   TrackMuteOptions,
   TrackSoloOptions,
 } from "../types.js"
@@ -46,6 +50,8 @@ export interface TauriPlayerOptions {
   preferredOutputDevice?: string
   shouldEnableNativeMidi?: boolean
   soundBankProvider?: SoundBankProvider
+  soundFontLibrary?: SoundFontLibrary
+  resolveAssetUrl?: (input: string | URL) => string
   playheadPollIntervalMs?: number
 }
 
@@ -107,6 +113,10 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     opts.soundBankProvider,
     new NullSoundBankProvider(),
   )
+  const library = defaultTo(
+    opts.soundFontLibrary,
+    createSoundFontLibrary({ resolveAssetUrl: opts.resolveAssetUrl }),
+  )
   const listeners = new Set<PlayheadListener>()
   const pollMs = defaultTo(opts.playheadPollIntervalMs, 33)
   let pollTimer: ReturnType<typeof setInterval> | undefined = void 0
@@ -147,13 +157,134 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     })
   }
 
-  const hydrate = async (summary: LoadSummary): Promise<void> => {
+  const loadSoundFont = async (source: SoundFontSource): Promise<RegisteredSoundFontInfo> => {
+    const id = source.id.trim()
+    if (id.length === 0) {
+      throw new Error("loadSoundFont requires a non-empty id")
+    }
+    library.register(source)
+    const kind = defaultTo(source.kind, "sf2")
+
+    if (kind === "sf2" && (await invoke<boolean>("plugin:midistage|has_soundfont", { id }))) {
+      const existingList = await invoke<RegisteredSoundFontInfo[]>("plugin:midistage|list_soundfonts")
+      const existing = existingList.find((item) => item.id === id)
+      if (isNotNil(existing)) {
+        return { ...existing, isReusedFromCache: true }
+      }
+    }
+
+    if (kind === "sf2" && isNotNil(source.filePath)) {
+      return invoke<RegisteredSoundFontInfo>("plugin:midistage|register_soundfont_file", {
+        id,
+        filePath: source.filePath,
+      })
+    }
+
+    if (kind === "sample") {
+      if (isNotNil(source.pcm)) {
+        const pcmArr: number[] = []
+        if (source.pcm instanceof Int16Array) {
+          for (let i = 0; i < source.pcm.length; i += 1) {
+            pcmArr.push(defaultTo(source.pcm[i], 0))
+          }
+        } else {
+          for (let i = 0; i < source.pcm.length; i += 1) {
+            const raw = defaultTo(source.pcm[i], 0)
+            const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0
+            pcmArr.push(Math.round(clamped * 32767))
+          }
+        }
+        return invoke<RegisteredSoundFontInfo>("plugin:midistage|register_sample_pcm", {
+          id,
+          pcmI16: pcmArr,
+          channels: defaultTo(source.channels, 1),
+          sampleRate: defaultTo(source.sampleRate, 48_000),
+          config: source.sampleConfig,
+          shouldReplace: defaultTo(source.shouldReplace, true),
+        })
+      }
+      const bytes = await library.resolveBytes(source)
+      const hasRiffHeader =
+        bytes.byteLength >= 12 &&
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46
+      const isWav =
+        source.sampleFormat === "wav" ? true : isNil(source.sampleFormat) ? hasRiffHeader : false
+      if (isWav) {
+        return invoke<RegisteredSoundFontInfo>("plugin:midistage|register_sample_wav", {
+          id,
+          bytes: Array.from(bytes),
+          config: source.sampleConfig,
+          shouldReplace: defaultTo(source.shouldReplace, true),
+        })
+      }
+      const ctx = new globalThis.AudioContext()
+      try {
+        const decoded = await ctx.decodeAudioData(bytes.slice().buffer)
+        const ch = Math.min(2, Math.max(1, decoded.numberOfChannels))
+        const left = decoded.getChannelData(0)
+        const right = ch > 1 ? decoded.getChannelData(1) : void 0
+        const pcmArr: number[] = []
+        for (let i = 0; i < decoded.length; i += 1) {
+          const l = defaultTo(left[i], 0)
+          pcmArr.push(Math.round((Number.isFinite(l) ? Math.max(-1, Math.min(1, l)) : 0) * 32767))
+          if (ch > 1) {
+            const r = isNotNil(right) ? defaultTo(right[i], 0) : l
+            pcmArr.push(Math.round((Number.isFinite(r) ? Math.max(-1, Math.min(1, r)) : 0) * 32767))
+          }
+        }
+        return await invoke<RegisteredSoundFontInfo>("plugin:midistage|register_sample_pcm", {
+          id,
+          pcmI16: pcmArr,
+          channels: ch,
+          sampleRate: Math.round(decoded.sampleRate),
+          config: source.sampleConfig,
+          shouldReplace: defaultTo(source.shouldReplace, true),
+        })
+      } finally {
+        await ctx.close().catch(() => void 0)
+      }
+    }
+
+    const sf2Bytes = await library.resolveBytes(source)
+    return invoke<RegisteredSoundFontInfo>("plugin:midistage|register_soundfont_bytes", {
+      id,
+      bytes: Array.from(sf2Bytes),
+    })
+  }
+
+  const hydrate = async (summary: LoadSummary): Promise<LoadSummary> => {
+    const missing = defaultTo(summary.missingSoundFonts, [])
+    const remainingMissing: string[] = []
+    const tasks: Promise<void>[] = []
+    for (const id of missing) {
+      const src = library.get(id)
+      if (isNil(src)) {
+        remainingMissing.push(id)
+        continue
+      }
+      tasks.push(
+        loadSoundFont(src)
+          .then(() => void 0)
+          .catch(() => {
+            remainingMissing.push(id)
+          }),
+      )
+    }
+    await Promise.all(tasks)
+
     await provider.hydrate({
       requiredPrograms: summary.requiredPrograms,
       loadFullSoundFont: loadSoundFontFull,
       loadSoundFontSlot,
       getSlotStats: () => invoke<SlotMemoryStats>("plugin:midistage|get_slot_stats"),
     })
+    return {
+      ...summary,
+      missingSoundFonts: remainingMissing,
+    }
   }
 
   return {
@@ -171,14 +302,22 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       const summary = await invoke<LoadSummary>("plugin:midistage|load_midi", {
         bytes: Array.from(bytes),
       })
-      await hydrate(summary)
-      return summary
+      return hydrate(summary)
     },
     loadScore: async (score: PlaybackScore) => {
       const summary = await invoke<LoadSummary>("plugin:midistage|load_score", { score })
-      await hydrate(summary)
-      return summary
+      return hydrate(summary)
     },
+    loadSoundFont,
+    registerSoundFonts: (sources) => {
+      library.register(sources)
+    },
+    hasSoundFont: (id: string) => invoke<boolean>("plugin:midistage|has_soundfont", { id }),
+    unregisterSoundFont: async (id: string) => {
+      library.unregister(id)
+      await invoke<void>("plugin:midistage|unregister_soundfont", { id })
+    },
+    listSoundFonts: () => invoke<RegisteredSoundFontInfo[]>("plugin:midistage|list_soundfonts"),
     loadSoundFontFull,
     clearSoundFontFull: () => invoke<void>("plugin:midistage|clear_soundfont"),
     loadSoundFontSlot,

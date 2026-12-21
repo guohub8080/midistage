@@ -1,5 +1,5 @@
 import { defaultTo, has } from "es-toolkit/compat"
-import { isFunction, isNil, isNotNil } from "es-toolkit/predicate"
+import { isFunction, isNil, isNotNil, isString } from "es-toolkit/predicate"
 
 import { createDeferred, toErrorMessage } from "../runtime.js"
 import type { Deferred } from "../runtime.js"
@@ -11,6 +11,8 @@ import type {
   PlaybackScore,
   PlayheadListener,
   PlayheadSnapshot,
+  RegisteredSoundFontInfo,
+  SampleZoneConfig,
   SampleZoneLoadOptions,
   SlotBudgetOptions,
   SlotMemoryStats,
@@ -20,6 +22,10 @@ import type {
   WebPlayerOptions,
 } from "../types.js"
 import { MIDISTAGE_WORKLET_PROCESSOR_NAME } from "../constants.js"
+
+// Injected at build time by tsup (`tsup.config.mjs`) with the minified `dist/worklet.js` source.
+// Eliminates cross-origin / 404 failures for `worklet.js` inside ExPubBook standalone & remote bundles.
+declare const __MIDISTAGE_INLINE_WORKLET_CODE__: string | undefined
 
 const DEFAULT_PROBE_TIMEOUT_MS = 3000
 
@@ -87,13 +93,14 @@ export class WebWasmBackend {
       : new globalThis.AudioContext()
 
     try {
-      const workletUrl = defaultTo(
-        options.workletUrl,
-        new URL("./worklet.js", import.meta.url),
-      )
-      await audioContext.audioWorklet.addModule(
-        workletUrl instanceof URL ? workletUrl.toString() : workletUrl,
-      )
+      const workletTarget = resolveWorkletModuleUrl(options)
+      try {
+        await audioContext.audioWorklet.addModule(workletTarget.url)
+      } finally {
+        if (workletTarget.shouldRevoke && has(globalThis, "URL") && isFunction(globalThis.URL.revokeObjectURL)) {
+          globalThis.URL.revokeObjectURL(workletTarget.url)
+        }
+      }
 
       const wasmBuffer = await resolveWasmBytes(options)
 
@@ -261,6 +268,107 @@ export class WebWasmBackend {
   async getSlotStats(): Promise<SlotMemoryStats> {
     const result = await this.#call({ command: "get-slot-stats" })
     return result as SlotMemoryStats
+  }
+
+  async registerSoundFontBytes(args: {
+    id: string
+    bytes: Uint8Array
+  }): Promise<RegisteredSoundFontInfo> {
+    const copy = args.bytes.slice()
+    const result = await this.#call({
+      command: "register-soundfont",
+      payload: { id: args.id, buffer: copy.buffer },
+      transfer: [copy.buffer],
+    })
+    return result as RegisteredSoundFontInfo
+  }
+
+  async registerSampleZone(args: {
+    id: string
+    shouldReplace?: boolean
+    config?: SampleZoneConfig
+    wavBytes?: Uint8Array
+    audioBytes?: Uint8Array
+    pcm?: Int16Array | Float32Array
+    sampleRate?: number
+    channels?: number
+  }): Promise<RegisteredSoundFontInfo> {
+    const shouldReplace = defaultTo(args.shouldReplace, true)
+    const configJson = isNotNil(args.config) ? JSON.stringify(args.config) : ""
+
+    if (isNotNil(args.wavBytes)) {
+      const copy = args.wavBytes.slice()
+      const result = await this.#call({
+        command: "register-sample-wav",
+        payload: {
+          id: args.id,
+          shouldReplace,
+          configJson,
+          buffer: copy.buffer,
+        },
+        transfer: [copy.buffer],
+      })
+      return result as RegisteredSoundFontInfo
+    }
+
+    if (isNotNil(args.audioBytes)) {
+      const decoded = await this.#audioContext.decodeAudioData(args.audioBytes.slice().buffer)
+      const pcm = audioBufferToInterleavedI16(decoded)
+      const result = await this.#call({
+        command: "register-sample-pcm",
+        payload: {
+          id: args.id,
+          shouldReplace,
+          sampleRate: Math.round(decoded.sampleRate),
+          channels: Math.min(2, Math.max(1, decoded.numberOfChannels)),
+          configJson,
+          buffer: pcm.buffer,
+        },
+        transfer: [pcm.buffer],
+      })
+      return result as RegisteredSoundFontInfo
+    }
+
+    if (isNotNil(args.pcm)) {
+      const sampleRate = defaultTo(args.sampleRate, Math.round(this.#audioContext.sampleRate))
+      const channels = defaultTo(args.channels, 1)
+      const pcmI16 = toInt16Copy(args.pcm)
+      const result = await this.#call({
+        command: "register-sample-pcm",
+        payload: {
+          id: args.id,
+          shouldReplace,
+          sampleRate,
+          channels,
+          configJson,
+          buffer: pcmI16.buffer,
+        },
+        transfer: [pcmI16.buffer],
+      })
+      return result as RegisteredSoundFontInfo
+    }
+
+    throw new Error("registerSampleZone requires one of wavBytes, audioBytes, or pcm")
+  }
+
+  async hasSoundFont(id: string): Promise<boolean> {
+    const result = await this.#call({
+      command: "has-soundfont",
+      payload: { id },
+    })
+    return result === true
+  }
+
+  async unregisterSoundFont(id: string): Promise<void> {
+    await this.#call({
+      command: "unregister-soundfont",
+      payload: { id },
+    })
+  }
+
+  async listSoundFonts(): Promise<RegisteredSoundFontInfo[]> {
+    const result = await this.#call({ command: "list-soundfonts" })
+    return result as RegisteredSoundFontInfo[]
   }
 
   async play(): Promise<void> {
@@ -438,6 +546,47 @@ export class WebWasmBackend {
   }
 }
 
+function readInlineWorkletCode(): string | undefined {
+  try {
+    return isString(__MIDISTAGE_INLINE_WORKLET_CODE__) &&
+      __MIDISTAGE_INLINE_WORKLET_CODE__.length > 0
+      ? __MIDISTAGE_INLINE_WORKLET_CODE__
+      : void 0
+  } catch {
+    return void 0
+  }
+}
+
+function resolveWorkletModuleUrl(options: WebPlayerOptions): {
+  url: string
+  shouldRevoke: boolean
+} {
+  if (isNotNil(options.workletUrl)) {
+    const resolved = isFunction(options.resolveAssetUrl)
+      ? options.resolveAssetUrl(options.workletUrl)
+      : options.workletUrl instanceof URL
+        ? options.workletUrl.toString()
+        : options.workletUrl
+    return { url: resolved, shouldRevoke: false }
+  }
+
+  const inlineCode = readInlineWorkletCode()
+  if (
+    isNotNil(inlineCode) &&
+    has(globalThis, "Blob") &&
+    has(globalThis, "URL") &&
+    isFunction(globalThis.URL.createObjectURL)
+  ) {
+    const blob = new globalThis.Blob([inlineCode], { type: "application/javascript" })
+    return { url: globalThis.URL.createObjectURL(blob), shouldRevoke: true }
+  }
+
+  return {
+    url: new URL("./worklet.js", import.meta.url).toString(),
+    shouldRevoke: false,
+  }
+}
+
 async function resolveWasmBytes(options: WebPlayerOptions): Promise<ArrayBuffer> {
   if (isNotNil(options.wasmBytes)) {
     if (options.wasmBytes instanceof ArrayBuffer) {
@@ -446,10 +595,14 @@ async function resolveWasmBytes(options: WebPlayerOptions): Promise<ArrayBuffer>
     return options.wasmBytes.slice().buffer
   }
 
-  const wasmUrl = defaultTo(
-    options.wasmUrl,
-    new URL("./wasm/midistage_wasm.wasm", import.meta.url),
-  )
+  // Keep static literal `new URL("./wasm/midistage_wasm.wasm", import.meta.url)` verbatim so
+  // bundlers (Vite / ExPubBook buildStandalone) automatically rewrite & bundle the `.wasm` asset.
+  const defaultWasmUrl = new URL("./wasm/midistage_wasm.wasm", import.meta.url)
+  const wasmUrl: string | URL = isNotNil(options.wasmUrl)
+    ? isFunction(options.resolveAssetUrl)
+      ? options.resolveAssetUrl(options.wasmUrl)
+      : options.wasmUrl
+    : defaultWasmUrl
   const fetchImpl = globalThis.fetch
   if (!isFunction(fetchImpl)) {
     throw new Error("fetch is unavailable to load midistage_wasm.wasm")

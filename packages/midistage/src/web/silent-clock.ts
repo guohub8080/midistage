@@ -9,6 +9,8 @@ import type {
   PlaybackScore,
   PlayheadListener,
   PlayheadSnapshot,
+  RegisteredSoundFontInfo,
+  SampleZoneConfig,
   SampleZoneLoadOptions,
   SlotBudgetOptions,
   SlotMemoryStats,
@@ -38,6 +40,7 @@ export class SilentClockBackend {
   #loopEndTick = 0
   #timerId: ReturnType<typeof setInterval> | undefined = void 0
   readonly #listeners = new Set<PlayheadListener>()
+  readonly #registeredSoundFonts = new Map<string, RegisteredSoundFontInfo>()
 
   async loadMidi(bytes: Uint8Array): Promise<LoadSummary> {
     if (bytes.byteLength === 0) {
@@ -56,6 +59,8 @@ export class SilentClockBackend {
       durationSeconds: this.#durationSeconds,
       tracks: [],
       requiredPrograms: [],
+      requiredSoundFonts: [],
+      missingSoundFonts: [],
     }
   }
 
@@ -86,10 +91,15 @@ export class SilentClockBackend {
     })
 
     const tracks = []
+    const requiredSet = new Set<string>()
     for (let idx = 0; idx < score.tracks.length; idx += 1) {
       const track = score.tracks[idx]
       if (isNil(track)) {
         continue
+      }
+      const effectiveSfId = defaultTo(track.soundFontId, score.defaultSoundFontId)
+      if (isNotNil(effectiveSfId) && effectiveSfId.trim().length > 0) {
+        requiredSet.add(effectiveSfId.trim())
       }
       tracks.push({
         trackIndex: idx,
@@ -98,8 +108,14 @@ export class SilentClockBackend {
         noteCount: track.notes.length,
         isMuted: false,
         isSolo: false,
+        soundFontId: effectiveSfId,
       })
     }
+
+    const requiredSoundFonts = Array.from(requiredSet).sort()
+    const missingSoundFonts = requiredSoundFonts.filter(
+      (id) => !this.#registeredSoundFonts.has(id),
+    )
 
     return {
       ppqn: this.#ppqn,
@@ -107,6 +123,8 @@ export class SilentClockBackend {
       durationSeconds: this.#durationSeconds,
       tracks,
       requiredPrograms: [],
+      requiredSoundFonts,
+      missingSoundFonts,
     }
   }
 
@@ -150,6 +168,67 @@ export class SilentClockBackend {
       evictedCount: 0,
       loadedSlots: [],
     }
+  }
+
+  async registerSoundFontBytes(args: {
+    id: string
+    bytes: Uint8Array
+  }): Promise<RegisteredSoundFontInfo> {
+    const existing = this.#registeredSoundFonts.get(args.id)
+    if (isNotNil(existing)) {
+      return { ...existing, isReusedFromCache: true }
+    }
+    const info: RegisteredSoundFontInfo = {
+      id: args.id,
+      kind: "sf2",
+      sha256: `silent:${args.id}:${args.bytes.byteLength}`,
+      approxBytes: args.bytes.byteLength,
+      presetCount: 1,
+      isReusedFromCache: false,
+    }
+    this.#registeredSoundFonts.set(args.id, info)
+    return info
+  }
+
+  async registerSampleZone(args: {
+    id: string
+    shouldReplace?: boolean
+    config?: SampleZoneConfig
+    wavBytes?: Uint8Array
+    audioBytes?: Uint8Array
+    pcm?: Int16Array | Float32Array
+    sampleRate?: number
+    channels?: number
+  }): Promise<RegisteredSoundFontInfo> {
+    const byteLen = isNotNil(args.wavBytes)
+      ? args.wavBytes.byteLength
+      : isNotNil(args.audioBytes)
+        ? args.audioBytes.byteLength
+        : isNotNil(args.pcm)
+          ? args.pcm.byteLength
+          : 0
+    const info: RegisteredSoundFontInfo = {
+      id: args.id,
+      kind: "sampler",
+      sha256: `silent-sample:${args.id}:${byteLen}`,
+      approxBytes: byteLen,
+      presetCount: 1,
+      isReusedFromCache: false,
+    }
+    this.#registeredSoundFonts.set(args.id, info)
+    return info
+  }
+
+  async hasSoundFont(id: string): Promise<boolean> {
+    return this.#registeredSoundFonts.has(id)
+  }
+
+  async unregisterSoundFont(id: string): Promise<void> {
+    this.#registeredSoundFonts.delete(id)
+  }
+
+  async listSoundFonts(): Promise<RegisteredSoundFontInfo[]> {
+    return Array.from(this.#registeredSoundFonts.values())
   }
 
   async play(): Promise<void> {
