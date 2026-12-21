@@ -27,9 +27,12 @@ export {
 } from "./soundfont-library.js"
 export type {
   AssetUrlResolver,
+  ResolveBytesWithProgressOptions,
+  ResolvedBytesResult,
   SoundFontLibraryOptions,
   SoundFontLibraryStats,
 } from "./soundfont-library.js"
+export { computeSha256Hex, computeSha256HexSync } from "./sha256.js"
 export { createWebPlayer } from "./web/index.js"
 export type * from "./types.js"
 

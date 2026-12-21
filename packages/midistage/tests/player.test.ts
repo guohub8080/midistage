@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 
 import {
+  computeSha256Hex,
+  computeSha256HexSync,
   createPlayer,
   createSoundFontLibrary,
   isTauriRuntime,
@@ -11,7 +13,11 @@ import {
   SplitManifestSoundBankProvider,
 } from "../src/index.js"
 import { createWebPlayer, SilentClockBackend } from "../src/web/index.js"
-import type { PlaybackScore, SoundFontSlotTarget } from "../src/types.js"
+import type {
+  PlaybackScore,
+  SoundAssetPreloadProgress,
+  SoundFontSlotTarget,
+} from "../src/types.js"
 
 const sampleScore: PlaybackScore = {
   ppqn: 480,
@@ -369,6 +375,182 @@ describe("midistage runtime and capability fallback", () => {
 
     await player1.dispose()
     await player2.dispose()
+  })
+
+  it("loads SoundAssetManifest, streams preload progress, verifies SHA-256, and reports offline readiness", async () => {
+    // 1. Verify both sync pure-TS and async Web Crypto SHA-256 against NIST test vectors.
+    const emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    const abcHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    expect(computeSha256HexSync(new Uint8Array(0))).toBe(emptyHash)
+    expect(await computeSha256Hex(new TextEncoder().encode("abc"))).toBe(abcHash)
+    expect(computeSha256HexSync(new TextEncoder().encode("abc"))).toBe(abcHash)
+
+    const pianoBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 10, 20, 30, 40, 50, 60, 70, 80])
+    const guzhengWavBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    const pianoSha = computeSha256HexSync(pianoBytes)
+    const guzhengSha = computeSha256HexSync(guzhengWavBytes)
+
+    let networkCalls = 0
+    const cache = new MemorySoundBankCache({ maxBytes: 1024 * 1024 })
+
+    const makeStreamResponse = (bytes: Uint8Array): Response => {
+      const half = Math.floor(bytes.byteLength / 2)
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.slice(0, half))
+          controller.enqueue(bytes.slice(half))
+          controller.close()
+        },
+      })
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-length": String(bytes.byteLength) },
+      })
+    }
+
+    const mockFetch = async (input: string | URL | Request): Promise<Response> => {
+      const url = String(input)
+      if (url === "https://book.example.com/books/piano-101/assets/soundfonts.json") {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            entries: [
+              {
+                id: "guohub/steinway-d",
+                file: "steinway.sf2",
+                sha256: pianoSha,
+                sizeBytes: pianoBytes.byteLength,
+                label: "Steinway Model D",
+              },
+              {
+                id: "guohub/guzheng-solo",
+                kind: "sample",
+                file: "guzheng-c4.wav",
+                sha256: guzhengSha,
+                sizeBytes: guzhengWavBytes.byteLength,
+                label: "Guzheng Solo",
+                sampleConfig: { rootPitch: 60 },
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      networkCalls += 1
+      if (url === "https://book.example.com/books/piano-101/assets/steinway.sf2") {
+        return makeStreamResponse(pianoBytes)
+      }
+      if (url === "https://book.example.com/books/piano-101/assets/guzheng-c4.wav") {
+        return makeStreamResponse(guzhengWavBytes)
+      }
+      return new Response("not found", { status: 404 })
+    }
+
+    const resolveBookAsset = (input: string | URL): string => {
+      const raw = input instanceof URL ? input.toString() : input
+      if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("blob:")) {
+        return raw
+      }
+      return `https://book.example.com/books/piano-101/${raw.replace(/^\.?\//, "")}`
+    }
+
+    const library = createSoundFontLibrary({
+      cache,
+      fetcher: mockFetch as typeof fetch,
+      resolveAssetUrl: resolveBookAsset,
+    })
+    const player = await createWebPlayer({ soundFontLibrary: library })
+
+    const registered = await player.loadSoundFontManifest("./assets/soundfonts.json")
+    expect(registered.map((s) => s.id)).toEqual(["guohub/steinway-d", "guohub/guzheng-solo"])
+
+    // Before preload: offline inspection reports 0 cached, 2 missing, 0 network requests!
+    const before = await player.inspectSoundFontsOffline()
+    expect(before.isFullyReady).toBe(false)
+    expect(before.cachedCount).toBe(0)
+    expect(before.missingCount).toBe(2)
+    expect(before.missingBytes).toBe(pianoBytes.byteLength + guzhengWavBytes.byteLength)
+    expect(networkCalls).toBe(0)
+
+    // Preload concurrently with streaming byte-level progress and engine warming.
+    const progressEvents: SoundAssetPreloadProgress[] = []
+    const report = await player.preloadSoundFonts({
+      concurrency: 2,
+      onProgress: (p) => {
+        progressEvents.push(p)
+      },
+    })
+    expect(report.totalCount).toBe(2)
+    expect(report.succeededCount).toBe(2)
+    expect(report.failedCount).toBe(0)
+    expect(report.networkFetchCount).toBe(2)
+    expect(report.totalBytes).toBe(pianoBytes.byteLength + guzhengWavBytes.byteLength)
+    expect(progressEvents.some((e) => e.status === "downloading")).toBe(true)
+    expect(progressEvents.some((e) => e.status === "warming")).toBe(true)
+    expect(progressEvents[progressEvents.length - 1]?.ratio).toBe(1)
+    expect(await player.hasSoundFont("guohub/steinway-d")).toBe(true)
+    expect(await player.hasSoundFont("guohub/guzheng-solo")).toBe(true)
+
+    // After preload: offline inspection reports 100% ready with 0 additional network calls.
+    const after = await player.inspectSoundFontsOffline()
+    expect(after.isFullyReady).toBe(true)
+    expect(after.cachedCount).toBe(2)
+    expect(after.missingCount).toBe(0)
+    expect(after.cachedBytes).toBe(pianoBytes.byteLength + guzhengWavBytes.byteLength)
+
+    // Second player sharing cache preloads with 100% cache hits and 0 network fetches!
+    const library2 = createSoundFontLibrary({
+      cache,
+      fetcher: mockFetch as typeof fetch,
+      resolveAssetUrl: resolveBookAsset,
+    })
+    const player2 = await createWebPlayer({ soundFontLibrary: library2 })
+    await player2.loadSoundFontManifest("./assets/soundfonts.json")
+    const report2 = await player2.preloadSoundFonts()
+    expect(report2.cacheHitCount).toBe(2)
+    expect(report2.networkFetchCount).toBe(0)
+    expect(networkCalls).toBe(2)
+
+    await player.dispose()
+    await player2.dispose()
+  })
+
+  it("rejects tampered bytes on SHA-256 mismatch without poisoning cache and respects AbortSignal", async () => {
+    const cache = new MemorySoundBankCache({ maxBytes: 1024 * 1024 })
+    const mockFetch = async (): Promise<Response> =>
+      new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })
+
+    const library = createSoundFontLibrary({
+      cache,
+      fetcher: mockFetch as typeof fetch,
+    })
+    library.registerManifest({
+      version: 1,
+      entries: [
+        {
+          id: "guohub/corrupted-sf2",
+          url: "https://cdn.example.com/corrupted.sf2",
+          sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        },
+      ],
+    })
+
+    const badReport = await library.preload()
+    expect(badReport.failedCount).toBe(1)
+    expect(badReport.items[0]?.isOk).toBe(false)
+    expect(badReport.items[0]?.error).toContain("SHA-256 mismatch")
+
+    // Corrupted payload must NOT be persisted in cache.
+    const offline = await library.inspectOfflineStatus()
+    expect(offline.cachedCount).toBe(0)
+    expect(offline.isFullyReady).toBe(false)
+
+    // Pre-aborted AbortSignal exits cleanly with error status.
+    const controller = new AbortController()
+    controller.abort()
+    const abortedReport = await library.preload({ signal: controller.signal })
+    expect(abortedReport.failedCount).toBe(1)
+    expect(abortedReport.items[0]?.error).toContain("aborted")
   })
 
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {

@@ -312,6 +312,24 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     registerSoundFonts: (sources) => {
       library.register(sources)
     },
+    registerSoundFontManifest: (input) => library.registerManifest(input),
+    loadSoundFontManifest: (input) => library.loadManifest(input),
+    preloadSoundFonts: (preloadOpts) => {
+      const shouldWarmEngine = defaultTo(preloadOpts?.shouldWarmEngine, true)
+      return library.preload({
+        ids: preloadOpts?.ids,
+        concurrency: preloadOpts?.concurrency,
+        shouldVerifySha256: preloadOpts?.shouldVerifySha256,
+        signal: preloadOpts?.signal,
+        onProgress: preloadOpts?.onProgress,
+        onWarm: shouldWarmEngine
+          ? async (source) => {
+              await loadSoundFont(source)
+            }
+          : void 0,
+      })
+    },
+    inspectSoundFontsOffline: (ids) => library.inspectOfflineStatus(ids),
     hasSoundFont: (id: string) => invoke<boolean>("plugin:midistage|has_soundfont", { id }),
     unregisterSoundFont: async (id: string) => {
       library.unregister(id)

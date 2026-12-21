@@ -108,6 +108,12 @@ export interface SoundFontSource {
   load?: () => Promise<Uint8Array | ArrayBuffer>
   /** Optional SHA-256 content fingerprint for immutable cross-score caching & deduplication. */
   sha256?: string
+  /** Optional known size in bytes (used for aggregate progress bars before HTTP headers arrive). */
+  sizeBytes?: number
+  /** Optional human-readable instrument label (e.g. "Steinway Model D"). */
+  label?: string
+  /** Whether this asset is required for full playback (default true). */
+  isRequired?: boolean
   /**
    * Whether to persist fetched bytes in the local `SoundBankCache`.
    * Automatically `false` for `blob:` / `data:` URLs (safe for ExPubBook encrypted `assets-enc/`).
@@ -123,6 +129,121 @@ export interface SoundFontSource {
   channels?: number
   /** When `kind === "sample"`, whether to replace existing zones under `id` (default `true`; `false` layers zones). */
   shouldReplace?: boolean
+}
+
+/**
+ * Declarative entry inside a `SoundAssetManifest` JSON document (can be bundled inside a book
+ * such as `assets/soundfonts.json` or hosted on a shared CDN).
+ */
+export interface SoundAssetManifestEntry {
+  /** Custom namespaced ID in midistage (e.g. `"guohub/steinway-d"` or `"guohub/guzheng-solo"`). */
+  id: string
+  kind?: "sf2" | "sample"
+  /** Relative path (resolved via manifest `baseUrl` / `resolveAssetUrl`) or absolute CDN/blob URL. */
+  url?: string
+  /** Alias for relative path inside a manifest directory. */
+  file?: string
+  /** Expected lowercase/uppercase hex SHA-256 digest for immutable caching & integrity verification. */
+  sha256?: string
+  /** Optional byte-size hint for accurate aggregate progress bars before headers arrive. */
+  sizeBytes?: number
+  /** Optional human-readable label for UI display. */
+  label?: string
+  /** Whether this asset is required for full playback (default `true`). */
+  isRequired?: boolean
+  shouldPersistCache?: boolean
+  sampleConfig?: SampleZoneConfig
+  sampleFormat?: "wav" | "audio"
+  shouldReplace?: boolean
+}
+
+export interface SoundAssetManifest {
+  version: 1
+  /** Optional base URL / relative prefix for `file` / `url` entries. */
+  baseUrl?: string
+  entries: SoundAssetManifestEntry[]
+}
+
+export type SoundAssetPreloadItemStatus =
+  | "cached"
+  | "downloading"
+  | "verifying"
+  | "warming"
+  | "ready"
+  | "error"
+
+export interface SoundAssetPreloadProgress {
+  /** Normalized progress in `[0, 1]` across all target entries. */
+  ratio: number
+  completedCount: number
+  totalCount: number
+  loadedBytes: number
+  totalBytes: number
+  currentId: string
+  status: SoundAssetPreloadItemStatus
+  isFromCache: boolean
+  error?: string
+}
+
+export interface SoundAssetPreloadItemResult {
+  id: string
+  kind: "sf2" | "sample"
+  isOk: boolean
+  isFromCache: boolean
+  byteLength: number
+  sha256?: string
+  error?: string
+}
+
+export interface SoundAssetPreloadReport {
+  totalCount: number
+  succeededCount: number
+  failedCount: number
+  cacheHitCount: number
+  networkFetchCount: number
+  totalBytes: number
+  items: SoundAssetPreloadItemResult[]
+}
+
+export interface SoundAssetPreloadOptions {
+  /** Optional subset of registered IDs to preload; defaults to all registered sources. */
+  ids?: readonly string[]
+  /** Max concurrent network fetches (default `3`). */
+  concurrency?: number
+  /** Verify SHA-256 integrity when an entry declares `sha256` (default `true`). */
+  shouldVerifySha256?: boolean
+  /** Optional `AbortSignal` to cancel in-flight downloads cleanly. */
+  signal?: AbortSignal
+  /** Streaming progress callback for download / warm-up UI bars. */
+  onProgress?: (progress: SoundAssetPreloadProgress) => void
+  /** Optional hook to also mount each loaded source into an active player/engine. */
+  onWarm?: (source: SoundFontSource) => Promise<void>
+}
+
+export interface PlayerPreloadSoundFontsOptions
+  extends Omit<SoundAssetPreloadOptions, "onWarm"> {
+  /** Also mount loaded assets directly into Rust/WASM engine memory for 0 ms playback start (default `true`). */
+  shouldWarmEngine?: boolean
+}
+
+export interface SoundAssetOfflineEntryStatus {
+  id: string
+  kind: "sf2" | "sample"
+  label?: string
+  isCached: boolean
+  isRequired: boolean
+  knownSizeBytes: number
+  sha256?: string
+}
+
+export interface SoundAssetOfflineReport {
+  totalCount: number
+  cachedCount: number
+  missingCount: number
+  cachedBytes: number
+  missingBytes: number
+  isFullyReady: boolean
+  entries: SoundAssetOfflineEntryStatus[]
 }
 
 export interface PlayheadSnapshot {
@@ -287,6 +408,14 @@ export interface PlayerClient {
   loadScore: (score: PlaybackScore) => Promise<LoadSummary>
   loadSoundFont: (source: SoundFontSource) => Promise<RegisteredSoundFontInfo>
   registerSoundFonts: (sources: SoundFontSource | readonly SoundFontSource[]) => void
+  registerSoundFontManifest: (
+    input: SoundAssetManifest | { manifest: SoundAssetManifest; baseUrl?: string },
+  ) => SoundFontSource[]
+  loadSoundFontManifest: (
+    input: string | URL | SoundAssetManifest,
+  ) => Promise<SoundFontSource[]>
+  preloadSoundFonts: (options?: PlayerPreloadSoundFontsOptions) => Promise<SoundAssetPreloadReport>
+  inspectSoundFontsOffline: (ids?: readonly string[]) => Promise<SoundAssetOfflineReport>
   hasSoundFont: (id: string) => Promise<boolean>
   unregisterSoundFont: (id: string) => Promise<void>
   listSoundFonts: () => Promise<RegisteredSoundFontInfo[]>

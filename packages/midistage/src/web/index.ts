@@ -51,9 +51,12 @@ export {
 } from "../soundfont-library.js"
 export type {
   AssetUrlResolver,
+  ResolveBytesWithProgressOptions,
+  ResolvedBytesResult,
   SoundFontLibraryOptions,
   SoundFontLibraryStats,
 } from "../soundfont-library.js"
+export { computeSha256Hex, computeSha256HexSync } from "../sha256.js"
 export type * from "../types.js"
 
 export interface WebPlayerInternalOptions extends WebPlayerOptions {
@@ -258,6 +261,24 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     registerSoundFonts: (sources) => {
       library.register(sources)
     },
+    registerSoundFontManifest: (input) => library.registerManifest(input),
+    loadSoundFontManifest: (input) => library.loadManifest(input),
+    preloadSoundFonts: (preloadOpts) => {
+      const shouldWarmEngine = defaultTo(preloadOpts?.shouldWarmEngine, true)
+      return library.preload({
+        ids: preloadOpts?.ids,
+        concurrency: preloadOpts?.concurrency,
+        shouldVerifySha256: preloadOpts?.shouldVerifySha256,
+        signal: preloadOpts?.signal,
+        onProgress: preloadOpts?.onProgress,
+        onWarm: shouldWarmEngine
+          ? async (source) => {
+              await loadSoundFont(source)
+            }
+          : void 0,
+      })
+    },
+    inspectSoundFontsOffline: (ids) => library.inspectOfflineStatus(ids),
     hasSoundFont: (id: string) => activeEngine.hasSoundFont(id),
     unregisterSoundFont: async (id: string) => {
       library.unregister(id)
