@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::sync::{Arc, RwLock};
 
 use rustysynth::SoundFont;
@@ -7,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::MidistageError;
 use crate::sampler::SampleZone;
+use crate::sf3::load_soundfont_any;
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -185,9 +185,7 @@ impl SharedSoundFontRegistry {
         let (sound_font, is_reused) = match existing_arc {
             Some(arc) => (arc, true),
             None => {
-                let mut cursor = Cursor::new(sf2_bytes);
-                let parsed = SoundFont::new(&mut cursor)
-                    .map_err(|err| MidistageError::InvalidSoundFont(err.to_string()))?;
+                let parsed = load_soundfont_any(sf2_bytes)?;
                 (Arc::new(parsed), false)
             }
         };

@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
-use std::io::Cursor;
 use std::sync::Arc;
 
-use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
+use rustysynth::{Synthesizer, SynthesizerSettings};
 
 use crate::error::MidistageError;
 use crate::model::{
@@ -11,6 +10,7 @@ use crate::model::{
 };
 use crate::registry::{RegisteredInstrument, SharedSoundFontRegistry};
 use crate::sampler::{SampleZone, SamplerInstrument};
+use crate::sf3::load_soundfont_any;
 
 const FALLBACK_MAX_VOICES: usize = 64;
 const METRONOME_MAX_VOICES: usize = 8;
@@ -616,11 +616,7 @@ impl SlottedSynthRouter {
         if sf2_bytes.is_empty() {
             return Err(MidistageError::EmptyInput);
         }
-        let mut cursor = Cursor::new(sf2_bytes);
-        let sound_font = Arc::new(
-            SoundFont::new(&mut cursor)
-                .map_err(|err| MidistageError::InvalidSoundFont(err.to_string()))?,
-        );
+        let sound_font = Arc::new(load_soundfont_any(sf2_bytes)?);
         let preset_count = sound_font.get_presets().len();
         let settings = SynthesizerSettings::new(self.sample_rate as i32);
         let synth = Synthesizer::new(&sound_font, &settings)
@@ -638,11 +634,7 @@ impl SlottedSynthRouter {
         if sf2_bytes.is_empty() {
             return Err(MidistageError::EmptyInput);
         }
-        let mut cursor = Cursor::new(sf2_bytes);
-        let sound_font = Arc::new(
-            SoundFont::new(&mut cursor)
-                .map_err(|err| MidistageError::InvalidSoundFont(err.to_string()))?,
-        );
+        let sound_font = Arc::new(load_soundfont_any(sf2_bytes)?);
         let settings = SynthesizerSettings::new(self.sample_rate as i32);
         let mut synth = Synthesizer::new(&sound_font, &settings)
             .map_err(|err| MidistageError::SynthInit(err.to_string()))?;

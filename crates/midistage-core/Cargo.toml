@@ -12,6 +12,7 @@ description = "Pure Rust platform-agnostic MIDI playback, timeline, and slotted 
 [dependencies]
 midly.workspace = true
 rustysynth.workspace = true
+lewton.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

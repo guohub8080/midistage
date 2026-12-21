@@ -7,12 +7,13 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
-description = "Offline SoundFont 2 (.sf2) per-instrument slicer CLI generating manifest.json + micro .sf2 slices for midistage"
+description = "Offline SoundFont 2/3 (.sf2/.sf3) per-instrument & key-range slicer CLI generating dual-compatible manifest.json + micro slices for midistage"
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+vorbis_rs = "0.5"
 
 [dev-dependencies]
 midistage-core = { path = "../midistage-core" }

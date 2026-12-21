@@ -19,4 +19,7 @@ pub enum SplitError {
 
     #[error("index overflow while building sliced SoundFont: {0}")]
     IndexOverflow(&'static str),
+
+    #[error("Ogg Vorbis SF3 encoding failed: {0}")]
+    VorbisEncode(String),
 }

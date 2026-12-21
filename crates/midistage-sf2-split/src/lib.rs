@@ -9,7 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use error::SplitError;
-pub use sf2::{ParsedSf2, PresetHeader};
+pub use sf2::{ParsedSf2, PresetHeader, SliceCompressMode, SliceOutput, SF3_VORBIS_FLAG};
 pub use sha256::sha256_hex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +18,7 @@ pub struct ManifestEntry {
     /// Namespaced midistage sound ID (e.g. `expub/gm/0-0-acoustic-grand-piano`), directly consumable by `loadSoundFontManifest`.
     pub id: String,
     pub kind: String,
+    pub format: String,
     pub label: String,
     pub bank: u16,
     pub program: u8,
@@ -26,6 +27,10 @@ pub struct ManifestEntry {
     pub bytes: usize,
     pub size_bytes: usize,
     pub sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_note: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_note: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,14 +50,21 @@ pub struct SlicedPreset {
     pub file_name: String,
     pub bytes: Vec<u8>,
     pub sha256: String,
+    pub is_sf3: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SplitOptions {
-    /// Appends 8-char SHA-256 hash into filenames (`bank000-prog000.<sha8>.sf2`) for immutable CDN caching.
+    /// Appends 8-char SHA-256 hash into filenames (`bank000-prog000.<sha8>.sf3`) for immutable CDN caching.
     pub should_hash_filenames: bool,
     /// Optional namespace prefix for generated `id` fields (e.g. `"expub/gm"` -> `"expub/gm/0-0-piano"`).
     pub namespace: Option<String>,
+    /// Compresses uncompressed SF2 samples into Ogg Vorbis SF3 slices (preserving already-SF3 samples losslessly).
+    pub compress_sf3: bool,
+    /// Ogg Vorbis VBR quality in `[-0.2, 1.0]` when `compress_sf3` is enabled (default `0.45`).
+    pub sf3_quality: f32,
+    /// Optional key-range vertical splits `(label, min_note, max_note)` for large solo instruments.
+    pub key_ranges: Vec<(String, u8, u8)>,
 }
 
 impl Default for SplitOptions {
@@ -60,6 +72,9 @@ impl Default for SplitOptions {
         Self {
             should_hash_filenames: true,
             namespace: None,
+            compress_sf3: false,
+            sf3_quality: 0.45,
+            key_ranges: Vec::new(),
         }
     }
 }
@@ -115,6 +130,25 @@ pub fn split_soundfont_bytes_with_options(
     // Deduplicate identical slice payloads across presets by content hash.
     let mut seen_hashes: BTreeMap<String, String> = BTreeMap::new();
 
+    let compress_mode = if options.compress_sf3 {
+        SliceCompressMode::CompressSf3 {
+            quality: options.sf3_quality,
+        }
+    } else {
+        SliceCompressMode::Preserve
+    };
+
+    type RangePlanItem = (Option<String>, Option<(u8, u8)>);
+    let range_plan: Vec<RangePlanItem> = if options.key_ranges.is_empty() {
+        vec![(None, None)]
+    } else {
+        options
+            .key_ranges
+            .iter()
+            .map(|(tag, lo, hi)| (Some(tag.clone()), Some((*lo, *hi))))
+            .collect()
+    };
+
     for idx in 0..parsed.preset_count() {
         let header = &parsed.phdr[idx];
         let bank = header.bank;
@@ -126,47 +160,64 @@ pub fn split_soundfont_bytes_with_options(
         }
 
         let name = header.display_name();
-        let bytes = parsed.slice_preset(idx)?;
-        let byte_len = bytes.len();
-        let hash = sha256_hex(&bytes);
-        let short_hash = &hash[..8];
+        for (range_tag, range_bounds) in &range_plan {
+            let sliced = parsed.slice_preset_with_options(idx, compress_mode, *range_bounds)?;
+            let bytes = sliced.bytes;
+            let byte_len = bytes.len();
+            let hash = sha256_hex(&bytes);
+            let short_hash = &hash[..8];
+            let ext = if sliced.is_sf3 { "sf3" } else { "sf2" };
+            let tag_suffix = range_tag
+                .as_deref()
+                .map(|t| format!("-{}", slugify_preset_name(t)))
+                .unwrap_or_default();
 
-        let file_name = if let Some(existing_file) = seen_hashes.get(&hash) {
-            existing_file.clone()
-        } else {
-            let candidate = if options.should_hash_filenames {
-                format!("bank{bank:03}-prog{program:03}.{short_hash}.sf2")
+            let file_name = if let Some(existing_file) = seen_hashes.get(&hash) {
+                existing_file.clone()
             } else {
-                format!("bank{bank:03}-prog{program:03}.sf2")
+                let candidate = if options.should_hash_filenames {
+                    format!("bank{bank:03}-prog{program:03}{tag_suffix}.{short_hash}.{ext}")
+                } else {
+                    format!("bank{bank:03}-prog{program:03}{tag_suffix}.{ext}")
+                };
+                seen_hashes.insert(hash.clone(), candidate.clone());
+                slices.push(SlicedPreset {
+                    bank,
+                    program,
+                    name: name.clone(),
+                    file_name: candidate.clone(),
+                    bytes,
+                    sha256: hash.clone(),
+                    is_sf3: sliced.is_sf3,
+                });
+                candidate
             };
-            seen_hashes.insert(hash.clone(), candidate.clone());
-            slices.push(SlicedPreset {
+
+            let base_id = build_entry_id(options.namespace.as_deref(), bank, program, &name);
+            let id = format!("{base_id}{tag_suffix}");
+            let label = match range_tag {
+                Some(t) => format!("{name} ({t})"),
+                None => name.clone(),
+            };
+            entries.push(ManifestEntry {
+                id,
+                kind: "sf2".to_owned(),
+                format: ext.to_owned(),
+                label,
                 bank,
                 program,
                 name: name.clone(),
-                file_name: candidate.clone(),
-                bytes,
-                sha256: hash.clone(),
+                file: file_name,
+                bytes: byte_len,
+                size_bytes: byte_len,
+                sha256: hash,
+                min_note: range_bounds.map(|(lo, _)| lo),
+                max_note: range_bounds.map(|(_, hi)| hi),
             });
-            candidate
-        };
-
-        let id = build_entry_id(options.namespace.as_deref(), bank, program, &name);
-        entries.push(ManifestEntry {
-            id,
-            kind: "sf2".to_owned(),
-            label: name.clone(),
-            bank,
-            program,
-            name,
-            file: file_name,
-            bytes: byte_len,
-            size_bytes: byte_len,
-            sha256: hash,
-        });
+        }
     }
 
-    entries.sort_by_key(|e| (e.bank, e.program));
+    entries.sort_by(|a, b| (a.bank, a.program, &a.id).cmp(&(b.bank, b.program, &b.id)));
     let clean_ns = options
         .namespace
         .as_deref()
@@ -499,6 +550,7 @@ mod tests {
             SplitOptions {
                 should_hash_filenames: true,
                 namespace: Some("expub/gm-lite".to_owned()),
+                ..SplitOptions::default()
             },
         )
         .expect("split with namespace");
@@ -515,5 +567,91 @@ mod tests {
         assert_eq!(piano.label, "Piano");
         assert_eq!(piano.size_bytes, piano.bytes);
         assert_eq!(piano.sha256.len(), 64);
+    }
+
+    #[test]
+    fn compresses_sf2_to_sf3_slices_reslices_losslessly_and_plays_in_midistage_core() {
+        let sf2 = build_synthetic_multi_preset_sf2();
+        let (sf2_manifest, sf2_slices) = split_soundfont_bytes(&sf2, None).expect("sf2 split");
+        let (sf3_manifest, sf3_slices) = split_soundfont_bytes_with_options(
+            &sf2,
+            None,
+            SplitOptions {
+                should_hash_filenames: true,
+                namespace: Some("expub/test-sf3".to_owned()),
+                compress_sf3: true,
+                sf3_quality: 0.45,
+                key_ranges: Vec::new(),
+            },
+        )
+        .expect("sf3 split");
+
+        assert_eq!(sf3_manifest.entries.len(), sf2_manifest.entries.len());
+        let piano_sf2 = sf2_slices.iter().find(|s| s.bank == 0 && s.program == 0).unwrap();
+        let piano_sf3 = sf3_slices.iter().find(|s| s.bank == 0 && s.program == 0).unwrap();
+        assert!(piano_sf3.is_sf3);
+        assert!(piano_sf3.file_name.ends_with(".sf3"));
+        assert!(midistage_core::is_sf3_bytes(&piano_sf3.bytes));
+        assert!(
+            piano_sf3.bytes.len() < piano_sf2.bytes.len(),
+            "expected SF3 slice ({}) to be smaller than SF2 slice ({})",
+            piano_sf3.bytes.len(),
+            piano_sf2.bytes.len()
+        );
+
+        // Lossless re-slice of an already-SF3 slice preserves SF3 format cleanly.
+        let reparsed = ParsedSf2::parse(&piano_sf3.bytes).expect("parse sf3");
+        assert!(reparsed.is_sf3());
+        let resliced = reparsed
+            .slice_preset_with_options(0, SliceCompressMode::Preserve, None)
+            .expect("lossless reslice sf3");
+        assert!(resliced.is_sf3);
+        assert_eq!(resliced.bytes, piano_sf3.bytes);
+
+        // Load compressed SF3 directly into midistage-core (via pure-Rust lewton decoder) and render audio!
+        let mut engine = MidiStageEngine::new(48_000).expect("engine");
+        engine
+            .register_soundfont("expub/test-sf3/0-0-piano", &piano_sf3.bytes)
+            .expect("register SF3 into SharedSoundFontRegistry");
+
+        let score = PlaybackScore {
+            ppqn: 480,
+            time_signatures: vec![],
+            tempo_events: vec![],
+            default_sound_font_id: None,
+            tracks: vec![ScoreTrack {
+                id: "t0".to_owned(),
+                name: "Piano".to_owned(),
+                default_channel: 0,
+                default_bank: 0,
+                default_program: 0,
+                sound_font_id: Some("expub/test-sf3/0-0-piano".to_owned()),
+                notes: vec![ScoreNote {
+                    start_tick: 0,
+                    duration_ticks: 480,
+                    pitch: 60,
+                    velocity: 110,
+                    channel: None,
+                    note_id: None,
+                    measure_id: None,
+                }],
+                controls: vec![],
+            }],
+        };
+        engine.load_score(&score).expect("load score");
+        engine.play();
+
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        engine.render_stereo(&mut left, &mut right);
+
+        let peak = left.iter().chain(right.iter()).fold(0.0_f32, |acc, &s| {
+            assert!(s.is_finite());
+            acc.max(s.abs())
+        });
+        assert!(
+            peak > 0.01,
+            "expected audible PCM decoded from SF3 via lewton + rustysynth, peak={peak}"
+        );
     }
 }

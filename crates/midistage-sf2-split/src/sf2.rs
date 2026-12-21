@@ -1,8 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU32, NonZeroU8};
+
+use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoderBuilder};
 
 use crate::error::SplitError;
 
+pub const SF3_VORBIS_FLAG: u16 = 0x0010;
+
 const GEN_INSTRUMENT: u16 = 41;
+const GEN_KEY_RANGE: u16 = 43;
 const GEN_SAMPLE_ID: u16 = 53;
 
 const PHDR_STRIDE: usize = 38;
@@ -12,6 +18,22 @@ const GEN_STRIDE: usize = 4;
 const INST_STRIDE: usize = 22;
 const SHDR_STRIDE: usize = 46;
 const SAMPLE_PAD_FRAMES: usize = 46;
+const MIN_VORBIS_COMPRESS_FRAMES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SliceCompressMode {
+    /// Preserves source encoding (losslessly slices `.sf3` Vorbis chunks or uncompressed `.sf2` PCM).
+    Preserve,
+    /// Compresses uncompressed PCM samples (>= 128 frames) into Ogg Vorbis `.sf3` while
+    /// preserving any already-compressed Vorbis samples losslessly.
+    CompressSf3 { quality: f32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct SliceOutput {
+    pub bytes: Vec<u8>,
+    pub is_sf3: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct PresetHeader {
@@ -65,6 +87,7 @@ struct SampleHeader {
 #[derive(Debug, Clone)]
 pub struct ParsedSf2 {
     pub phdr: Vec<PresetHeader>,
+    major_version: u16,
     pbag: Vec<BagRecord>,
     pmod: Vec<[u8; MOD_STRIDE]>,
     pgen: Vec<GenRecord>,
@@ -88,6 +111,7 @@ impl ParsedSf2 {
         let riff_size = read_u32_le(bytes, 4)? as usize;
         let riff_end = (8_usize.saturating_add(riff_size)).min(bytes.len());
 
+        let mut major_version: u16 = 2;
         let mut smpl: Option<Vec<u8>> = None;
         let mut sm24: Option<Vec<u8>> = None;
         let mut pdta_chunks: BTreeMap<[u8; 4], &[u8]> = BTreeMap::new();
@@ -111,6 +135,13 @@ impl ParsedSf2 {
             if &id == b"LIST" && payload.len() >= 4 {
                 let list_type = read_fourcc(payload, 0)?;
                 match &list_type {
+                    b"INFO" => {
+                        for (sub_id, sub_payload) in iter_subchunks(&payload[4..])? {
+                            if &sub_id == b"ifil" && sub_payload.len() >= 4 {
+                                major_version = read_u16_le(sub_payload, 0)?;
+                            }
+                        }
+                    }
                     b"sdta" => {
                         for (sub_id, sub_payload) in iter_subchunks(&payload[4..])? {
                             if &sub_id == b"smpl" {
@@ -153,6 +184,7 @@ impl ParsedSf2 {
 
         Ok(Self {
             phdr,
+            major_version,
             pbag,
             pmod,
             pgen,
@@ -170,8 +202,30 @@ impl ParsedSf2 {
         self.phdr.len().saturating_sub(1)
     }
 
-    /// Extracts a single preset (by index in `0..preset_count()`) into a self-contained SF2.01 binary.
+    pub fn is_sf3(&self) -> bool {
+        self.major_version >= 3
+            || self
+                .shdr
+                .iter()
+                .take(self.shdr.len().saturating_sub(1))
+                .any(|s| (s.sample_type & SF3_VORBIS_FLAG) != 0)
+    }
+
+    /// Extracts a single preset (by index in `0..preset_count()`) preserving source SF2/SF3 format.
     pub fn slice_preset(&self, preset_index: usize) -> Result<Vec<u8>, SplitError> {
+        Ok(self
+            .slice_preset_with_options(preset_index, SliceCompressMode::Preserve, None)?
+            .bytes)
+    }
+
+    /// Extracts a single preset with optional SF3 compression and optional MIDI key-range filter.
+    /// Returns `Ok(None)` if `key_range` excludes all sounding zones in the preset.
+    pub fn slice_preset_with_options(
+        &self,
+        preset_index: usize,
+        compress: SliceCompressMode,
+        key_range: Option<(u8, u8)>,
+    ) -> Result<SliceOutput, SplitError> {
         let live_presets = self.preset_count();
         if preset_index >= live_presets {
             return Err(SplitError::CorruptTable {
@@ -191,7 +245,8 @@ impl ParsedSf2 {
             });
         }
 
-        // 1. Collect referenced instruments in deterministic order.
+        // 1. Filter preset zones (keeping global zone + zones overlapping optional key_range).
+        let mut kept_pbags: Vec<usize> = Vec::new();
         let mut used_inst_indices = BTreeSet::new();
         for bag_idx in pbag_start..pbag_end {
             let gen_start = usize::from(self.pbag[bag_idx].gen_ndx);
@@ -202,29 +257,32 @@ impl ParsedSf2 {
                     detail: format!("invalid pgen range {gen_start}..{gen_end}"),
                 });
             }
-            for g in &self.pgen[gen_start..gen_end] {
-                if g.oper == GEN_INSTRUMENT {
-                    let inst_idx = usize::from(g.amount);
-                    if inst_idx + 1 >= self.inst.len() {
-                        return Err(SplitError::CorruptTable {
-                            table: "inst",
-                            detail: format!("instrument index {inst_idx} out of bounds"),
-                        });
-                    }
-                    used_inst_indices.insert(inst_idx);
+            let gens = &self.pgen[gen_start..gen_end];
+            let inst_gen = gens.iter().find(|g| g.oper == GEN_INSTRUMENT);
+            let is_global = bag_idx == pbag_start && inst_gen.is_none();
+
+            if !is_global && !zone_overlaps_key_range(gens, key_range) {
+                continue;
+            }
+            kept_pbags.push(bag_idx);
+
+            if let Some(g) = inst_gen {
+                let inst_idx = usize::from(g.amount);
+                if inst_idx + 1 >= self.inst.len() {
+                    return Err(SplitError::CorruptTable {
+                        table: "inst",
+                        detail: format!("instrument index {inst_idx} out of bounds"),
+                    });
                 }
+                used_inst_indices.insert(inst_idx);
             }
         }
 
-        let inst_remap: BTreeMap<usize, u16> = used_inst_indices
-            .iter()
-            .enumerate()
-            .map(|(new_idx, &old_idx)| (old_idx, new_idx as u16))
-            .collect();
-
-        // 2. Collect referenced samples (plus stereo-linked partner samples).
+        // 2. Filter instrument zones & collect referenced samples (plus stereo-linked partner samples).
+        let mut kept_ibags_by_inst: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut used_sample_indices = BTreeSet::new();
         let live_samples = self.shdr.len().saturating_sub(1);
+
         for &old_inst_idx in &used_inst_indices {
             let ibag_start = usize::from(self.inst[old_inst_idx].inst_bag_ndx);
             let ibag_end = usize::from(self.inst[old_inst_idx + 1].inst_bag_ndx);
@@ -234,6 +292,7 @@ impl ParsedSf2 {
                     detail: format!("invalid ibag range {ibag_start}..{ibag_end}"),
                 });
             }
+            let mut inst_kept = Vec::new();
             for bag_idx in ibag_start..ibag_end {
                 let gen_start = usize::from(self.ibag[bag_idx].gen_ndx);
                 let gen_end = usize::from(self.ibag[bag_idx + 1].gen_ndx);
@@ -243,28 +302,42 @@ impl ParsedSf2 {
                         detail: format!("invalid igen range {gen_start}..{gen_end}"),
                     });
                 }
-                for g in &self.igen[gen_start..gen_end] {
-                    if g.oper == GEN_SAMPLE_ID {
-                        let s_idx = usize::from(g.amount);
-                        if s_idx >= live_samples {
-                            return Err(SplitError::CorruptTable {
-                                table: "shdr",
-                                detail: format!("sample index {s_idx} out of bounds"),
-                            });
-                        }
-                        used_sample_indices.insert(s_idx);
-                        // Preserve stereo-linked partner sample if valid.
-                        let s_type = self.shdr[s_idx].sample_type & 0x7FFF;
-                        if matches!(s_type, 2 | 4 | 8) {
-                            let link = usize::from(self.shdr[s_idx].sample_link);
-                            if link < live_samples {
-                                used_sample_indices.insert(link);
-                            }
+                let gens = &self.igen[gen_start..gen_end];
+                let sample_gen = gens.iter().find(|g| g.oper == GEN_SAMPLE_ID);
+                let is_global = bag_idx == ibag_start && sample_gen.is_none();
+
+                if !is_global && !zone_overlaps_key_range(gens, key_range) {
+                    continue;
+                }
+                inst_kept.push(bag_idx);
+
+                if let Some(g) = sample_gen {
+                    let s_idx = usize::from(g.amount);
+                    if s_idx >= live_samples {
+                        return Err(SplitError::CorruptTable {
+                            table: "shdr",
+                            detail: format!("sample index {s_idx} out of bounds"),
+                        });
+                    }
+                    used_sample_indices.insert(s_idx);
+                    // Preserve stereo-linked partner sample (masking ROM 0x8000 and SF3 Vorbis 0x0010).
+                    let base_type = self.shdr[s_idx].sample_type & !(0x8000 | SF3_VORBIS_FLAG);
+                    if matches!(base_type, 2 | 4 | 8) {
+                        let link = usize::from(self.shdr[s_idx].sample_link);
+                        if link < live_samples {
+                            used_sample_indices.insert(link);
                         }
                     }
                 }
             }
+            kept_ibags_by_inst.insert(old_inst_idx, inst_kept);
         }
+
+        let inst_remap: BTreeMap<usize, u16> = used_inst_indices
+            .iter()
+            .enumerate()
+            .map(|(new_idx, &old_idx)| (old_idx, new_idx as u16))
+            .collect();
 
         let sample_remap: BTreeMap<usize, u16> = used_sample_indices
             .iter()
@@ -272,67 +345,225 @@ impl ParsedSf2 {
             .map(|(new_idx, &old_idx)| (old_idx, new_idx as u16))
             .collect();
 
-        // 3. Build compact smpl / optional sm24 & rebased shdr table.
-        let total_src_samples = self.smpl.len() / 2;
-        let has_valid_sm24 = self
-            .sm24
-            .as_ref()
-            .is_some_and(|s24| s24.len() >= total_src_samples);
+        // 3. Prepare each kept sample (either uncompressed PCM or Vorbis-compressed SF3).
+        enum PreparedSample {
+            Pcm {
+                pcm_bytes: Vec<u8>,
+                pcm24_bytes: Option<Vec<u8>>,
+                rel_loop_start: u32,
+                rel_loop_end: u32,
+            },
+            Vorbis {
+                ogg_bytes: Vec<u8>,
+                rel_loop_start: u32,
+                rel_loop_end: u32,
+            },
+        }
 
+        let total_src_samples = self.smpl.len() / 2;
+        let has_valid_sm24 = !self.is_sf3()
+            && matches!(compress, SliceCompressMode::Preserve)
+            && self
+                .sm24
+                .as_ref()
+                .is_some_and(|s24| s24.len() >= total_src_samples);
+
+        let mut prepared: Vec<(usize, PreparedSample)> =
+            Vec::with_capacity(used_sample_indices.len());
+        let mut output_has_vorbis = false;
+
+        for &old_s_idx in &used_sample_indices {
+            let old = &self.shdr[old_s_idx];
+            let is_src_vorbis = (old.sample_type & SF3_VORBIS_FLAG) != 0;
+
+            if is_src_vorbis {
+                let byte_start = old.start as usize;
+                let byte_end = (old.end as usize).min(self.smpl.len());
+                if byte_end < byte_start {
+                    return Err(SplitError::CorruptTable {
+                        table: "shdr",
+                        detail: format!("SF3 sample {old_s_idx} has end < start"),
+                    });
+                }
+                output_has_vorbis = true;
+                prepared.push((
+                    old_s_idx,
+                    PreparedSample::Vorbis {
+                        ogg_bytes: self.smpl[byte_start..byte_end].to_vec(),
+                        rel_loop_start: old.start_loop,
+                        rel_loop_end: old.end_loop,
+                    },
+                ));
+                continue;
+            }
+
+            // Source sample is uncompressed 16-bit PCM.
+            let (byte_start, byte_end, is_sample_indexed) =
+                if (old.end as usize) >= (old.start as usize)
+                    && (old.end as usize).saturating_mul(2) <= self.smpl.len()
+                {
+                    ((old.start as usize) * 2, (old.end as usize) * 2, true)
+                } else if (old.end as usize) >= (old.start as usize)
+                    && (old.end as usize) <= self.smpl.len()
+                {
+                    let len = ((old.end as usize) - (old.start as usize)) & !1;
+                    (old.start as usize, (old.start as usize) + len, false)
+                } else {
+                    return Err(SplitError::CorruptTable {
+                        table: "shdr",
+                        detail: format!(
+                            "sample {old_s_idx} range {}..{} out of bounds",
+                            old.start, old.end
+                        ),
+                    });
+                };
+
+            let pcm_slice = &self.smpl[byte_start..byte_end];
+            let sample_len = (pcm_slice.len() / 2) as u32;
+            let rel_loop_start = if is_sample_indexed {
+                old.start_loop.saturating_sub(old.start).min(sample_len)
+            } else {
+                old.start_loop.min(sample_len)
+            };
+            let rel_loop_end = if is_sample_indexed {
+                old.end_loop
+                    .saturating_sub(old.start)
+                    .min(sample_len)
+                    .max(rel_loop_start)
+            } else {
+                old.end_loop.min(sample_len).max(rel_loop_start)
+            };
+
+            match compress {
+                SliceCompressMode::CompressSf3 { quality }
+                    if (sample_len as usize) >= MIN_VORBIS_COMPRESS_FRAMES =>
+                {
+                    let ogg_bytes = encode_pcm_i16_to_vorbis(
+                        pcm_slice,
+                        old.sample_rate,
+                        quality,
+                        (old_s_idx as i32).wrapping_add(1),
+                    )?;
+                    output_has_vorbis = true;
+                    prepared.push((
+                        old_s_idx,
+                        PreparedSample::Vorbis {
+                            ogg_bytes,
+                            rel_loop_start,
+                            rel_loop_end,
+                        },
+                    ));
+                }
+                _ => {
+                    let pcm24 = if has_valid_sm24 {
+                        self.sm24.as_ref().map(|s24| {
+                            let s = old.start as usize;
+                            let e = (s + sample_len as usize).min(s24.len());
+                            s24[s..e].to_vec()
+                        })
+                    } else {
+                        None
+                    };
+                    prepared.push((
+                        old_s_idx,
+                        PreparedSample::Pcm {
+                            pcm_bytes: pcm_slice.to_vec(),
+                            pcm24_bytes: pcm24,
+                            rel_loop_start,
+                            rel_loop_end,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Write ALL uncompressed PCM samples first (even byte offset 0..N) so sample-point indices
+        // stay 100% valid even in mixed SF3 files, then append all Vorbis byte blocks.
         let mut new_smpl: Vec<u8> = Vec::new();
-        let mut new_sm24: Option<Vec<u8>> = if has_valid_sm24 {
+        let mut new_sm24: Option<Vec<u8>> = if has_valid_sm24 && !output_has_vorbis {
             Some(Vec::new())
         } else {
             None
         };
-        let mut new_shdr: Vec<SampleHeader> = Vec::with_capacity(used_sample_indices.len() + 1);
+        let mut built_shdr: Vec<Option<SampleHeader>> = vec![None; prepared.len()];
 
-        for &old_s_idx in &used_sample_indices {
-            let old = &self.shdr[old_s_idx];
-            let old_start = old.start as usize;
-            let old_end = (old.end as usize).min(total_src_samples);
-            if old_end < old_start {
-                return Err(SplitError::CorruptTable {
-                    table: "shdr",
-                    detail: format!("sample {old_s_idx} has end < start"),
+        for (slot_idx, (old_s_idx, item)) in prepared.iter().enumerate() {
+            if let PreparedSample::Pcm {
+                pcm_bytes,
+                pcm24_bytes,
+                rel_loop_start,
+                rel_loop_end,
+            } = item
+            {
+                let old = &self.shdr[*old_s_idx];
+                let sample_len = (pcm_bytes.len() / 2) as u32;
+                let new_start = (new_smpl.len() / 2) as u32;
+                let new_end = new_start
+                    .checked_add(sample_len)
+                    .ok_or(SplitError::IndexOverflow("smpl sample count"))?;
+                new_smpl.extend_from_slice(pcm_bytes);
+                new_smpl.resize(new_smpl.len() + SAMPLE_PAD_FRAMES * 2, 0);
+
+                if let (Some(dst24), Some(src24)) = (new_sm24.as_mut(), pcm24_bytes.as_ref()) {
+                    dst24.extend_from_slice(src24);
+                    dst24.resize(dst24.len() + SAMPLE_PAD_FRAMES, 0);
+                }
+
+                let remapped_link = sample_remap
+                    .get(&usize::from(old.sample_link))
+                    .copied()
+                    .unwrap_or(0);
+                built_shdr[slot_idx] = Some(SampleHeader {
+                    name: old.name,
+                    start: new_start,
+                    end: new_end,
+                    start_loop: new_start + *rel_loop_start,
+                    end_loop: new_start + *rel_loop_end,
+                    sample_rate: old.sample_rate,
+                    original_pitch: old.original_pitch,
+                    pitch_correction: old.pitch_correction,
+                    sample_link: remapped_link,
+                    sample_type: old.sample_type & !SF3_VORBIS_FLAG,
                 });
             }
-            let sample_len = old_end - old_start;
-            let new_start = (new_smpl.len() / 2) as u32;
-            let new_end = new_start
-                .checked_add(sample_len as u32)
-                .ok_or(SplitError::IndexOverflow("smpl sample count"))?;
+        }
 
-            let byte_start = old_start * 2;
-            let byte_end = old_end * 2;
-            new_smpl.extend_from_slice(&self.smpl[byte_start..byte_end]);
-            // SF2.01 requires 46 zero-valued sample frames padding after every sample.
-            new_smpl.resize(new_smpl.len() + SAMPLE_PAD_FRAMES * 2, 0);
+        for (slot_idx, (old_s_idx, item)) in prepared.iter().enumerate() {
+            if let PreparedSample::Vorbis {
+                ogg_bytes,
+                rel_loop_start,
+                rel_loop_end,
+            } = item
+            {
+                let old = &self.shdr[*old_s_idx];
+                let new_start = u32::try_from(new_smpl.len())
+                    .map_err(|_| SplitError::IndexOverflow("sf3 smpl byte offset"))?;
+                new_smpl.extend_from_slice(ogg_bytes);
+                let new_end = u32::try_from(new_smpl.len())
+                    .map_err(|_| SplitError::IndexOverflow("sf3 smpl byte offset"))?;
 
-            if let (Some(dst24), Some(src24)) = (new_sm24.as_mut(), self.sm24.as_ref()) {
-                dst24.extend_from_slice(&src24[old_start..old_end]);
-                dst24.resize(dst24.len() + SAMPLE_PAD_FRAMES, 0);
+                let remapped_link = sample_remap
+                    .get(&usize::from(old.sample_link))
+                    .copied()
+                    .unwrap_or(0);
+                built_shdr[slot_idx] = Some(SampleHeader {
+                    name: old.name,
+                    start: new_start,
+                    end: new_end,
+                    start_loop: *rel_loop_start,
+                    end_loop: *rel_loop_end,
+                    sample_rate: old.sample_rate,
+                    original_pitch: old.original_pitch,
+                    pitch_correction: old.pitch_correction,
+                    sample_link: remapped_link,
+                    sample_type: old.sample_type | SF3_VORBIS_FLAG,
+                });
             }
+        }
 
-            let rel_loop_start = old.start_loop.saturating_sub(old.start).min(sample_len as u32);
-            let rel_loop_end = old.end_loop.saturating_sub(old.start).min(sample_len as u32);
-            let remapped_link = sample_remap
-                .get(&usize::from(old.sample_link))
-                .copied()
-                .unwrap_or(0);
-
-            new_shdr.push(SampleHeader {
-                name: old.name,
-                start: new_start,
-                end: new_end,
-                start_loop: new_start + rel_loop_start,
-                end_loop: new_start + rel_loop_end,
-                sample_rate: old.sample_rate,
-                original_pitch: old.original_pitch,
-                pitch_correction: old.pitch_correction,
-                sample_link: remapped_link,
-                sample_type: old.sample_type,
-            });
+        let mut new_shdr: Vec<SampleHeader> = Vec::with_capacity(prepared.len() + 1);
+        for rec in built_shdr.into_iter().flatten() {
+            new_shdr.push(rec);
         }
         new_shdr.push(sentinel_shdr());
 
@@ -344,15 +575,17 @@ impl ParsedSf2 {
 
         for &old_inst_idx in &used_inst_indices {
             let old_inst = &self.inst[old_inst_idx];
-            let ibag_start = usize::from(old_inst.inst_bag_ndx);
-            let ibag_end = usize::from(self.inst[old_inst_idx + 1].inst_bag_ndx);
+            let kept = kept_ibags_by_inst
+                .get(&old_inst_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             new_inst.push(InstRecord {
                 name: old_inst.name,
                 inst_bag_ndx: to_u16(new_ibag.len(), "ibag")?,
             });
 
-            for bag_idx in ibag_start..ibag_end {
+            for &bag_idx in kept {
                 let gen_start = usize::from(self.ibag[bag_idx].gen_ndx);
                 let gen_end = usize::from(self.ibag[bag_idx + 1].gen_ndx);
                 let mod_start = usize::from(self.ibag[bag_idx].mod_ndx);
@@ -398,7 +631,7 @@ impl ParsedSf2 {
         let mut new_pmod: Vec<[u8; MOD_STRIDE]> = Vec::new();
         let mut new_pgen: Vec<GenRecord> = Vec::new();
 
-        for bag_idx in pbag_start..pbag_end {
+        for &bag_idx in &kept_pbags {
             let gen_start = usize::from(self.pbag[bag_idx].gen_ndx);
             let gen_end = usize::from(self.pbag[bag_idx + 1].gen_ndx);
             let mod_start = usize::from(self.pbag[bag_idx].mod_ndx);
@@ -455,6 +688,7 @@ impl ParsedSf2 {
         new_pgen.push(GenRecord { oper: 0, amount: 0 });
 
         // 6. Assemble INFO + sdta + pdta into final RIFF/sfbk binary.
+        let output_is_sf3 = output_has_vorbis;
         let slice_title = phdr_cur.display_name();
         let info_list = build_info_list(
             if slice_title.is_empty() {
@@ -462,6 +696,7 @@ impl ParsedSf2 {
             } else {
                 &slice_title
             },
+            output_is_sf3,
             new_sm24.is_some(),
         );
         let sdta_list = build_sdta_list(&new_smpl, new_sm24.as_deref());
@@ -478,8 +713,67 @@ impl ParsedSf2 {
         out.extend_from_slice(&info_list);
         out.extend_from_slice(&sdta_list);
         out.extend_from_slice(&pdta_list);
-        Ok(out)
+        Ok(SliceOutput {
+            bytes: out,
+            is_sf3: output_is_sf3,
+        })
     }
+}
+
+fn zone_overlaps_key_range(gens: &[GenRecord], filter: Option<(u8, u8)>) -> bool {
+    let Some((filter_lo, filter_hi)) = filter else {
+        return true;
+    };
+    let Some(range_gen) = gens.iter().find(|g| g.oper == GEN_KEY_RANGE) else {
+        return true;
+    };
+    let zone_lo = (range_gen.amount & 0x00FF) as u8;
+    let zone_hi = ((range_gen.amount >> 8) & 0x00FF) as u8;
+    zone_lo <= filter_hi && zone_hi >= filter_lo
+}
+
+fn encode_pcm_i16_to_vorbis(
+    pcm_le_bytes: &[u8],
+    sample_rate: u32,
+    quality: f32,
+    stream_serial: i32,
+) -> Result<Vec<u8>, SplitError> {
+    let clamped_sr = sample_rate.clamp(8_000, 192_000);
+    let sr = NonZeroU32::new(clamped_sr)
+        .ok_or_else(|| SplitError::VorbisEncode("invalid sample rate".to_owned()))?;
+    let channels = NonZeroU8::new(1)
+        .ok_or_else(|| SplitError::VorbisEncode("invalid channel count".to_owned()))?;
+    let clamped_quality = if quality.is_finite() {
+        quality.clamp(-0.2, 1.0)
+    } else {
+        0.45
+    };
+
+    let mut samples_f32 = Vec::with_capacity(pcm_le_bytes.len() / 2);
+    for chunk in pcm_le_bytes.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+        samples_f32.push(f32::from(s) / 32768.0);
+    }
+
+    let mut ogg_buf = Vec::new();
+    let mut encoder = VorbisEncoderBuilder::new_with_serial(sr, channels, &mut ogg_buf, stream_serial)
+        .bitrate_management_strategy(VorbisBitrateManagementStrategy::QualityVbr {
+            target_quality: clamped_quality,
+        })
+        .build()
+        .map_err(|err| SplitError::VorbisEncode(err.to_string()))?;
+
+    // Feed in 4096-frame blocks for steady encoder framing.
+    for block in samples_f32.chunks(4096) {
+        encoder
+            .encode_audio_block([block])
+            .map_err(|err| SplitError::VorbisEncode(err.to_string()))?;
+    }
+    encoder
+        .finish()
+        .map_err(|err| SplitError::VorbisEncode(err.to_string()))?;
+
+    Ok(ogg_buf)
 }
 
 fn require_chunk<'a>(
@@ -637,11 +931,17 @@ fn parse_shdr(data: &[u8]) -> Result<Vec<SampleHeader>, SplitError> {
     Ok(out)
 }
 
-fn build_info_list(title: &str, has_sm24: bool) -> Vec<u8> {
+fn build_info_list(title: &str, is_sf3: bool, has_sm24: bool) -> Vec<u8> {
     let mut body = Vec::new();
-    let minor: u16 = if has_sm24 { 4 } else { 1 };
+    let (major, minor): (u16, u16) = if is_sf3 {
+        (3, 0)
+    } else if has_sm24 {
+        (2, 4)
+    } else {
+        (2, 1)
+    };
     let mut ifil = [0_u8; 4];
-    ifil[0..2].copy_from_slice(&2_u16.to_le_bytes());
+    ifil[0..2].copy_from_slice(&major.to_le_bytes());
     ifil[2..4].copy_from_slice(&minor.to_le_bytes());
     write_chunk(&mut body, b"ifil", &ifil);
     write_chunk(&mut body, b"isng", &zstr_even("EMU8000"));
@@ -805,9 +1105,7 @@ fn read_fourcc(data: &[u8], offset: usize) -> Result<[u8; 4], SplitError> {
     let slice = data
         .get(offset..offset + 4)
         .ok_or_else(|| SplitError::InvalidRiff("unexpected EOF reading fourcc".to_owned()))?;
-    let mut out = [0_u8; 4];
-    out.copy_from_slice(slice);
-    Ok(out)
+    Ok([slice[0], slice[1], slice[2], slice[3]])
 }
 
 fn read_u16_le(data: &[u8], offset: usize) -> Result<u16, SplitError> {

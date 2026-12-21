@@ -6,6 +6,7 @@ pub mod midi_parser;
 pub mod model;
 pub mod registry;
 pub mod sampler;
+pub mod sf3;
 pub mod synth;
 pub mod tempo;
 
@@ -26,5 +27,6 @@ pub use registry::{
 pub use sampler::{
     parse_wav_pcm, DecodedWav, SampleLoopMode, SampleZone, SampleZoneConfig, SamplerInstrument,
 };
+pub use sf3::{is_sf3_bytes, load_soundfont_any, sf3_to_sf2_bytes, SF3_VORBIS_FLAG};
 pub use synth::{FallbackSynth, SlottedSynthRouter, SynthBackend};
 pub use tempo::TempoMap;
