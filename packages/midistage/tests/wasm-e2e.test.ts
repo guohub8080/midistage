@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url"
 import { defaultTo } from "es-toolkit/compat"
 import { describe, expect, it } from "vitest"
 
+import { BUILTIN_SYNTH_PRESETS } from "../src/builtins.js"
+
 /* eslint-disable max-params -- WebAssembly extern "C" ABI exports take flat scalar parameters */
 interface RawWasmExports {
   memory: WebAssembly.Memory
@@ -55,7 +57,10 @@ interface RawWasmExports {
   ms_list_soundfonts_json: (handle: number) => number
   ms_set_transpose: (handle: number, semitones: number) => number
   ms_set_emit_external_midi: (handle: number, isEnabled: number) => number
+  ms_set_live_soundfont: (handle: number, channel: number, idPtr: number, idLen: number) => number
+  ms_send_live_midi: (handle: number, status: number, data1: number, data2: number) => number
   ms_play: (handle: number) => number
+  ms_stop: (handle: number) => number
   ms_render: (handle: number, frames: number) => number
   ms_snapshot_playhead_json: (handle: number) => number
 }
@@ -336,6 +341,53 @@ describe("compiled midistage_wasm.wasm end-to-end", () => {
       expect(wasm.ms_unregister_soundfont(handle, idMem.ptr, idMem.len)).toBe(0)
       expect(wasm.ms_has_soundfont(handle, idMem.ptr, idMem.len)).toBe(0)
       wasm.ms_free(idMem.ptr, idMem.len)
+    } finally {
+      wasm.ms_destroy(handle)
+    }
+  })
+
+  it("ships all 24 zero-config built-in midistage/* synth IDs ready to play in compiled WASM", async () => {
+    const testDir = path.dirname(fileURLToPath(import.meta.url))
+    const wasmPath = path.resolve(testDir, "..", "dist", "wasm", "midistage_wasm.wasm")
+    const wasmBytes = fs.readFileSync(wasmPath)
+    const instantiated = await WebAssembly.instantiate(wasmBytes, {})
+    const wasm = instantiated.instance.exports as unknown as RawWasmExports
+
+    expect(BUILTIN_SYNTH_PRESETS.length).toBe(24)
+    const handle = wasm.ms_create(48_000)
+    expect(handle).toBeGreaterThan(0)
+    const encoder = new TextEncoder()
+
+    try {
+      for (const preset of BUILTIN_SYNTH_PRESETS) {
+        const idBytes = encoder.encode(preset.id)
+        const idPtr = wasm.ms_alloc(idBytes.byteLength)
+        new Uint8Array(wasm.memory.buffer, idPtr, idBytes.byteLength).set(idBytes)
+
+        expect(wasm.ms_has_soundfont(handle, idPtr, idBytes.byteLength)).toBe(1)
+
+        const ch = preset.engine === "drum_kit" ? 9 : 0
+        const note = preset.engine === "drum_kit" ? 36 : 60
+        expect(wasm.ms_set_live_soundfont(handle, ch, idPtr, idBytes.byteLength)).toBe(0)
+        wasm.ms_free(idPtr, idBytes.byteLength)
+
+        expect(wasm.ms_send_live_midi(handle, 0x90 | ch, note, 110)).toBe(0)
+        let peak = 0
+        for (let b = 0; b < 4; b += 1) {
+          expect(wasm.ms_render(handle, 256)).toBe(0)
+          const left = new Float32Array(wasm.memory.buffer, wasm.ms_left_ptr(handle), 256)
+          const right = new Float32Array(wasm.memory.buffer, wasm.ms_right_ptr(handle), 256)
+          for (let i = 0; i < 256; i += 1) {
+            const l = defaultTo(left[i], 0)
+            const r = defaultTo(right[i], 0)
+            expect(Number.isFinite(l)).toBe(true)
+            expect(Number.isFinite(r)).toBe(true)
+            peak = Math.max(peak, Math.abs(l), Math.abs(r))
+          }
+        }
+        expect(peak).toBeGreaterThan(0.01)
+        expect(wasm.ms_send_live_midi(handle, 0x80 | ch, note, 0)).toBe(0)
+      }
     } finally {
       wasm.ms_destroy(handle)
     }

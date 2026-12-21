@@ -1,6 +1,7 @@
 import { defaultTo } from "es-toolkit/compat"
 import { isNil, isNotNil } from "es-toolkit/predicate"
 
+import { isBuiltinSynthId } from "../builtins.js"
 import type {
   BarBeatTarget,
   LiveMidiMessage,
@@ -116,7 +117,7 @@ export class SilentClockBackend {
 
     const requiredSoundFonts = Array.from(requiredSet).sort()
     const missingSoundFonts = requiredSoundFonts.filter(
-      (id) => !this.#registeredSoundFonts.has(id),
+      (id) => !this.#registeredSoundFonts.has(id) && !isBuiltinSynthId(id),
     )
 
     return {
@@ -242,7 +243,10 @@ export class SilentClockBackend {
   }
 
   async hasSoundFont(id: string): Promise<boolean> {
-    return this.#registeredSoundFonts.has(id)
+    if (this.#registeredSoundFonts.has(id)) {
+      return true
+    }
+    return isBuiltinSynthId(id)
   }
 
   async unregisterSoundFont(id: string): Promise<void> {

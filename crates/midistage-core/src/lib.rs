@@ -1,4 +1,5 @@
 pub mod algosynth;
+pub mod builtin_synths;
 pub mod chasing;
 pub mod engine;
 pub mod error;
@@ -14,6 +15,9 @@ pub mod tempo;
 pub use algosynth::{
     AdsrConfig, AlgoSynthInstrument, FilterKind, FmAlgorithm, FmOperatorConfig, SynthEngineConfig,
     SynthPatch, WaveShape,
+};
+pub use builtin_synths::{
+    builtin_synth_presets, is_builtin_synth_id, resolve_builtin_synth_patch, BuiltinSynthSpec,
 };
 
 pub use chasing::{ChannelState, MidiStateChaser};

@@ -34,6 +34,17 @@ export type {
   SoundFontLibraryStats,
 } from "./soundfont-library.js"
 export {
+  BUILTIN_SYNTH_IDS,
+  BUILTIN_SYNTH_PRESETS,
+  isBuiltinSynthId,
+} from "./builtins.js"
+export type {
+  BuiltinSynthCategory,
+  BuiltinSynthEngine,
+  BuiltinSynthId,
+  BuiltinSynthPresetInfo,
+} from "./builtins.js"
+export {
   decodeMidiMessage,
   decodeMidiOutputMessage,
   decodePackedMidiOutBatch,

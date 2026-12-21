@@ -5,6 +5,7 @@ use rustysynth::SoundFont;
 use serde::{Deserialize, Serialize};
 
 use crate::algosynth::SynthPatch;
+use crate::builtin_synths::{is_builtin_synth_id, resolve_builtin_synth_patch};
 use crate::error::MidistageError;
 use crate::sampler::SampleZone;
 use crate::sf3::load_soundfont_any;
@@ -122,6 +123,7 @@ pub enum RegisteredInstrument {
 #[derive(Default)]
 struct RegistryInner {
     by_id: BTreeMap<String, RegisteredInstrument>,
+    builtin_cache: BTreeMap<String, RegisteredInstrument>,
     sf2_by_hash: BTreeMap<String, Arc<SoundFont>>,
 }
 
@@ -353,17 +355,38 @@ impl SharedSoundFontRegistry {
     }
 
     pub fn get(&self, id: &str) -> Option<RegisteredInstrument> {
-        self.inner
-            .read()
-            .ok()
-            .and_then(|guard| guard.by_id.get(id.trim()).cloned())
+        let trimmed = id.trim();
+        if let Ok(guard) = self.inner.read() {
+            if let Some(found) = guard.by_id.get(trimmed) {
+                return Some(found.clone());
+            }
+            if let Some(cached) = guard.builtin_cache.get(trimmed) {
+                return Some(cached.clone());
+            }
+        }
+        let (patch, raw_json) = resolve_builtin_synth_patch(trimmed)?;
+        let entry = RegisteredInstrument::Synth {
+            patch: Arc::new(patch),
+            sha256: sha256_hex(raw_json.as_bytes()),
+            approx_bytes: raw_json.len(),
+        };
+        if let Ok(mut guard) = self.inner.write() {
+            guard
+                .builtin_cache
+                .entry(trimmed.to_owned())
+                .or_insert_with(|| entry.clone());
+        }
+        Some(entry)
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.inner
+        let trimmed = id.trim();
+        let has_user = self
+            .inner
             .read()
             .ok()
-            .is_some_and(|guard| guard.by_id.contains_key(id.trim()))
+            .is_some_and(|guard| guard.by_id.contains_key(trimmed));
+        has_user || is_builtin_synth_id(trimmed)
     }
 
     pub fn unregister(&self, id: &str) -> bool {

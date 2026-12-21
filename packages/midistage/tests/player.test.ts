@@ -5,12 +5,15 @@ import { defaultTo, has } from "es-toolkit/compat"
 import { describe, expect, it, vi } from "vitest"
 
 import {
+  BUILTIN_SYNTH_IDS,
+  BUILTIN_SYNTH_PRESETS,
   computeSha256Hex,
   computeSha256HexSync,
   createPlayer,
   createSoundFontLibrary,
   decodeMidiMessage,
   decodePackedMidiOutBatch,
+  isBuiltinSynthId,
   isTauriRuntime,
   MemorySoundBankCache,
   SplitManifestSoundBankProvider,
@@ -1651,6 +1654,38 @@ describe("midistage runtime and capability fallback", () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it("exposes 24 zero-config built-in midistage/* synth IDs ready without extra setup", async () => {
+    expect(BUILTIN_SYNTH_IDS.length).toBe(24)
+    expect(BUILTIN_SYNTH_PRESETS.length).toBe(24)
+    expect(isBuiltinSynthId("midistage/piano-physical-grand")).toBe(true)
+    expect(isBuiltinSynthId("midistage/drum-kit-808")).toBe(true)
+    expect(isBuiltinSynthId("custom/not-builtin")).toBe(false)
+
+    const player = await createWebPlayer()
+    expect(await player.hasSoundFont("midistage/piano-physical-grand")).toBe(true)
+    expect(await player.hasSoundFont("midistage/violin-bowed-solo")).toBe(true)
+    expect(await player.hasSoundFont("midistage/drum-kit-808")).toBe(true)
+
+    const summary = await player.loadScore({
+      ppqn: 480,
+      tracks: [
+        {
+          id: "piano",
+          soundFontId: "midistage/piano-physical-grand",
+          notes: [{ startTick: 0, durationTicks: 480, pitch: 60, velocity: 100 }],
+        },
+        {
+          id: "drums",
+          defaultChannel: 9,
+          soundFontId: "midistage/drum-kit-808",
+          notes: [{ startTick: 0, durationTicks: 240, pitch: 36, velocity: 110, channel: 9 }],
+        },
+      ],
+    })
+    expect(summary.missingSoundFonts).toEqual([])
+    await player.dispose()
   })
 
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {
