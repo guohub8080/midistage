@@ -1,0 +1,24 @@
+[package]
+name = "tauri-plugin-midistage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Tauri 2 native plugin and standalone Rust cpal+midir runtime for midistage"
+
+[features]
+default = ["tauri-plugin"]
+tauri-plugin = ["dep:tauri"]
+
+[dependencies]
+midistage-core = { path = "../midistage-core" }
+cpal.workspace = true
+midir.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tauri = { workspace = true, default-features = false, optional = true }

@@ -1,0 +1,22 @@
+pub mod chasing;
+pub mod engine;
+pub mod error;
+pub mod meter;
+pub mod midi_parser;
+pub mod model;
+pub mod synth;
+pub mod tempo;
+
+pub use chasing::{ChannelState, MidiStateChaser};
+pub use engine::MidiStageEngine;
+pub use error::MidistageError;
+pub use meter::TimeSigMap;
+pub use midi_parser::{build_from_score, parse_smf, ParsedSequence};
+pub use model::{
+    BarBeatPosition, LoadSummary, MetronomeAccent, MetronomeBeat, PlaybackScore, PlayheadSnapshot,
+    RawMidiPacket, RequiredProgram, ScoreControlEvent, ScoreControlKind, ScoreNote, ScoreTrack,
+    TempoCurveKind, TempoPoint, TimeSignaturePoint, TimelineEvent, TimelineEventKind, TrackSummary,
+    DRUM_BANK, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
+};
+pub use synth::{FallbackSynth, SlottedSynthRouter, SynthBackend};
+pub use tempo::TempoMap;

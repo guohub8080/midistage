@@ -1,0 +1,620 @@
+use std::ptr;
+use std::slice;
+
+use midistage_core::{MidiStageEngine, PlaybackScore};
+
+const DEFAULT_BLOCK_CAPACITY: usize = 512;
+
+pub struct WasmHandle {
+    engine: MidiStageEngine,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    result_buf: Vec<u8>,
+    error_buf: Vec<u8>,
+    midi_out_buf: Vec<u8>,
+}
+
+impl WasmHandle {
+    fn set_error(&mut self, message: &str) {
+        self.error_buf.clear();
+        self.error_buf.extend_from_slice(message.as_bytes());
+    }
+
+    fn clear_error(&mut self) {
+        self.error_buf.clear();
+    }
+
+    fn set_result_json<T: serde::Serialize>(&mut self, value: &T) -> i32 {
+        self.result_buf.clear();
+        match serde_json::to_writer(&mut self.result_buf, value) {
+            Ok(()) => {
+                self.clear_error();
+                0
+            }
+            Err(err) => {
+                self.set_error(&err.to_string());
+                -1
+            }
+        }
+    }
+}
+
+#[inline]
+fn combine_u64(lo: u32, hi: u32) -> u64 {
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
+/// Allocates `len` zeroed bytes in linear memory so the JS host can write MIDI/SF2/JSON payloads.
+#[no_mangle]
+pub extern "C" fn ms_alloc(len: usize) -> *mut u8 {
+    if len == 0 {
+        return ptr::null_mut();
+    }
+    let boxed: Box<[u8]> = vec![0_u8; len].into_boxed_slice();
+    Box::into_raw(boxed) as *mut u8
+}
+
+/// Frees a buffer previously returned by `ms_alloc` with the exact same `len`.
+///
+/// # Safety
+/// `ptr` must have been allocated by `ms_alloc(len)` and not freed yet.
+#[no_mangle]
+pub unsafe extern "C" fn ms_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let slice_ptr = ptr::slice_from_raw_parts_mut(ptr, len);
+    drop(Box::from_raw(slice_ptr));
+}
+
+#[no_mangle]
+pub extern "C" fn ms_create(sample_rate: u32) -> *mut WasmHandle {
+    let Ok(engine) = MidiStageEngine::new(sample_rate) else {
+        return ptr::null_mut();
+    };
+    let handle = Box::new(WasmHandle {
+        engine,
+        left: vec![0.0_f32; DEFAULT_BLOCK_CAPACITY],
+        right: vec![0.0_f32; DEFAULT_BLOCK_CAPACITY],
+        result_buf: Vec::with_capacity(1024),
+        error_buf: Vec::with_capacity(256),
+        midi_out_buf: Vec::with_capacity(512),
+    });
+    Box::into_raw(handle)
+}
+
+/// Destroys a handle created by `ms_create`.
+///
+/// # Safety
+/// `handle` must be null or a live pointer returned by `ms_create`.
+#[no_mangle]
+pub unsafe extern "C" fn ms_destroy(handle: *mut WasmHandle) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+/// # Safety
+/// `handle` must be a valid live handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ms_left_ptr(handle: *const WasmHandle) -> *const f32 {
+    handle.as_ref().map_or(ptr::null(), |h| h.left.as_ptr())
+}
+
+/// # Safety
+/// `handle` must be a valid live handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ms_right_ptr(handle: *const WasmHandle) -> *const f32 {
+    handle.as_ref().map_or(ptr::null(), |h| h.right.as_ptr())
+}
+
+/// # Safety
+/// `handle` must be a valid live handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ms_result_ptr(handle: *const WasmHandle) -> *const u8 {
+    handle
+        .as_ref()
+        .map_or(ptr::null(), |h| h.result_buf.as_ptr())
+}
+
+/// # Safety
+/// `handle` must be a valid live handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ms_result_len(handle: *const WasmHandle) -> usize {
+    handle.as_ref().map_or(0, |h| h.result_buf.len())
+}
+
+/// # Safety
+/// `handle` must be a valid live handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ms_error_ptr(handle: *const WasmHandle) -> *const u8 {
+    handle
+        .as_ref()
+        .map_or(ptr::null(), |h| h.error_buf.as_ptr())
+}
+
+/// # Safety
+/// `handle` must be a valid live handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ms_error_len(handle: *const WasmHandle) -> usize {
+    handle.as_ref().map_or(0, |h| h.error_buf.len())
+}
+
+/// # Safety
+/// `handle` must be a valid live handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ms_midi_out_ptr(handle: *const WasmHandle) -> *const u8 {
+    handle
+        .as_ref()
+        .map_or(ptr::null(), |h| h.midi_out_buf.as_ptr())
+}
+
+/// # Safety
+/// `handle` must be a valid live handle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ms_midi_out_len(handle: *const WasmHandle) -> usize {
+    handle.as_ref().map_or(0, |h| h.midi_out_buf.len())
+}
+
+/// # Safety
+/// `handle` must be valid, and `(ptr, len)` must reference readable bytes in linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn ms_load_midi(
+    handle: *mut WasmHandle,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let bytes = if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    };
+    match h.engine.load_midi(bytes) {
+        Ok(summary) => h.set_result_json(&summary),
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be valid, and `(ptr, len)` must reference UTF-8 JSON bytes of `PlaybackScore`.
+#[no_mangle]
+pub unsafe extern "C" fn ms_load_score_json(
+    handle: *mut WasmHandle,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    if ptr.is_null() || len == 0 {
+        h.set_error("empty PlaybackScore JSON payload");
+        return -1;
+    }
+    let bytes = slice::from_raw_parts(ptr, len);
+    let score: PlaybackScore = match serde_json::from_slice(bytes) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            h.set_error(&err.to_string());
+            return -1;
+        }
+    };
+    match h.engine.load_score(&score) {
+        Ok(summary) => h.set_result_json(&summary),
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be valid, and `(ptr, len)` must reference `.sf2` bytes in linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn ms_load_soundfont_full(
+    handle: *mut WasmHandle,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let bytes = if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    };
+    match h.engine.load_soundfont_full(bytes) {
+        Ok(preset_count) => {
+            h.clear_error();
+            preset_count.min(i32::MAX as usize) as i32
+        }
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_clear_soundfont_full(handle: *mut WasmHandle) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.clear_soundfont_full();
+    h.clear_error();
+    0
+}
+
+/// # Safety
+/// `handle` must be valid, and `(ptr, len)` must reference `.sf2` bytes in linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn ms_load_soundfont_slot(
+    handle: *mut WasmHandle,
+    bank: u32,
+    program: u32,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let bytes = if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    };
+    match h
+        .engine
+        .load_soundfont_slot(bank as u16, (program & 0x7F) as u8, bytes)
+    {
+        Ok(()) => {
+            h.clear_error();
+            0
+        }
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_unload_soundfont_slot(
+    handle: *mut WasmHandle,
+    bank: u32,
+    program: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine
+        .unload_soundfont_slot(bank as u16, (program & 0x7F) as u8);
+    h.clear_error();
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_play(handle: *mut WasmHandle) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.play();
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_pause(handle: *mut WasmHandle) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.pause();
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_stop(handle: *mut WasmHandle) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.stop();
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_seek_tick(
+    handle: *mut WasmHandle,
+    tick_lo: u32,
+    tick_hi: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.seek_tick(combine_u64(tick_lo, tick_hi));
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_seek_seconds(handle: *mut WasmHandle, seconds: f64) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.seek_seconds(seconds);
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_seek_bar_beat(
+    handle: *mut WasmHandle,
+    bar: u32,
+    beat: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.seek_bar_beat(bar, beat);
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_speed_ratio(handle: *mut WasmHandle, ratio: f64) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    match h.engine.set_speed_ratio(ratio) {
+        Ok(()) => {
+            h.clear_error();
+            0
+        }
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_transpose(handle: *mut WasmHandle, semitones: i32) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let clamped = semitones.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+    match h.engine.set_transpose(clamped) {
+        Ok(()) => {
+            h.clear_error();
+            0
+        }
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_loop_range(
+    handle: *mut WasmHandle,
+    is_enabled: u32,
+    start_lo: u32,
+    start_hi: u32,
+    end_lo: u32,
+    end_hi: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let range = if is_enabled == 0 {
+        None
+    } else {
+        Some((combine_u64(start_lo, start_hi), combine_u64(end_lo, end_hi)))
+    };
+    match h.engine.set_loop_range(range) {
+        Ok(()) => {
+            h.clear_error();
+            0
+        }
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_track_mute(
+    handle: *mut WasmHandle,
+    track_index: u32,
+    is_muted: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.set_track_mute(track_index as usize, is_muted != 0);
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_track_solo(
+    handle: *mut WasmHandle,
+    track_index: u32,
+    is_solo: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.set_track_solo(track_index as usize, is_solo != 0);
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_metronome(
+    handle: *mut WasmHandle,
+    is_enabled: u32,
+    volume: f32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.set_metronome(is_enabled != 0, volume);
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_emit_external_midi(
+    handle: *mut WasmHandle,
+    is_enabled: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine.set_emit_external_midi(is_enabled != 0);
+    0
+}
+
+/// Renders `frames` stereo samples into internal planar buffers (`ms_left_ptr` / `ms_right_ptr`)
+/// and packs any external MIDI packets into `ms_midi_out_ptr` (8 bytes per packet).
+///
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_render(handle: *mut WasmHandle, frames: usize) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    if frames == 0 {
+        return 0;
+    }
+    if h.left.len() < frames {
+        h.left.resize(frames, 0.0);
+    }
+    if h.right.len() < frames {
+        h.right.resize(frames, 0.0);
+    }
+    h.engine
+        .render_stereo(&mut h.left[..frames], &mut h.right[..frames]);
+
+    // Pack external MIDI outbox as flat 8-byte records: [sample_offset: u32 LE, status, data1, data2, 0].
+    h.midi_out_buf.clear();
+    let packets = h.engine.drain_external_midi();
+    if !packets.is_empty() {
+        h.midi_out_buf.reserve(packets.len() * 8);
+        for pkt in packets {
+            h.midi_out_buf
+                .extend_from_slice(&pkt.sample_offset.to_le_bytes());
+            h.midi_out_buf.push(pkt.status);
+            h.midi_out_buf.push(pkt.data1);
+            h.midi_out_buf.push(pkt.data2);
+            h.midi_out_buf.push(0);
+        }
+    }
+    0
+}
+
+/// Serializes the current `PlayheadSnapshot` into `ms_result_ptr` / `ms_result_len`.
+///
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_snapshot_playhead_json(handle: *mut WasmHandle) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let snapshot = h.engine.playhead_snapshot();
+    h.set_result_json(&snapshot)
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_active_voice_count(handle: *const WasmHandle) -> u32 {
+    handle
+        .as_ref()
+        .map_or(0, |h| h.engine.active_voice_count() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_c_abi_lifecycle_load_and_render() {
+        unsafe {
+            let handle = ms_create(48_000);
+            assert!(!handle.is_null());
+
+            let score_json = r#"{
+                "ppqn": 480,
+                "tracks": [{
+                    "id": "t0",
+                    "name": "Lead",
+                    "defaultChannel": 0,
+                    "defaultBank": 0,
+                    "defaultProgram": 0,
+                    "notes": [{
+                        "startTick": 0,
+                        "durationTicks": 480,
+                        "pitch": 69,
+                        "velocity": 100,
+                        "noteId": "n-a4",
+                        "measureId": "m-1"
+                    }]
+                }]
+            }"#;
+            let buf = ms_alloc(score_json.len());
+            assert!(!buf.is_null());
+            ptr::copy_nonoverlapping(score_json.as_ptr(), buf, score_json.len());
+            let rc = ms_load_score_json(handle, buf, score_json.len());
+            ms_free(buf, score_json.len());
+            assert_eq!(rc, 0);
+
+            assert_eq!(ms_play(handle), 0);
+            assert_eq!(ms_render(handle, 256), 0);
+
+            let left = slice::from_raw_parts(ms_left_ptr(handle), 256);
+            let peak = left.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            assert!(peak > 0.01);
+
+            assert_eq!(ms_snapshot_playhead_json(handle), 0);
+            let snap_bytes = slice::from_raw_parts(ms_result_ptr(handle), ms_result_len(handle));
+            let snap_str = std::str::from_utf8(snap_bytes).unwrap();
+            assert!(snap_str.contains("\"n-a4\""));
+
+            ms_destroy(handle);
+        }
+    }
+}

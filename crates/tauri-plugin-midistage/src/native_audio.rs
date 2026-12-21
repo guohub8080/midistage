@@ -1,0 +1,774 @@
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, Stream, StreamConfig};
+use crossbeam_channel::{bounded, Receiver, Sender};
+use midistage_core::{LoadSummary, MidiStageEngine, PlaybackScore, PlayheadSnapshot, RawMidiPacket};
+
+use crate::error::{CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiPortInfo, NativeMidiStatus};
+use crate::native_midi::NativeMidiRouter;
+
+enum AudioCommand {
+    LoadMidi {
+        bytes: Vec<u8>,
+        reply: Sender<Result<LoadSummary, NativeError>>,
+    },
+    LoadScore {
+        score: PlaybackScore,
+        reply: Sender<Result<LoadSummary, NativeError>>,
+    },
+    LoadSoundFontFull {
+        bytes: Vec<u8>,
+        reply: Sender<Result<usize, NativeError>>,
+    },
+    ClearSoundFontFull,
+    LoadSoundFontSlot {
+        bank: u16,
+        program: u8,
+        bytes: Vec<u8>,
+        reply: Sender<Result<(), NativeError>>,
+    },
+    UnloadSoundFontSlot {
+        bank: u16,
+        program: u8,
+    },
+    Play,
+    Pause,
+    Stop,
+    SeekTick(u64),
+    SeekSeconds(f64),
+    SeekBarBeat {
+        bar: u32,
+        beat: u32,
+    },
+    SetSpeedRatio {
+        ratio: f64,
+        reply: Sender<Result<(), NativeError>>,
+    },
+    SetTranspose {
+        semitones: i8,
+        reply: Sender<Result<(), NativeError>>,
+    },
+    SetLoopRange {
+        range: Option<(u64, u64)>,
+        reply: Sender<Result<(), NativeError>>,
+    },
+    SetTrackMute {
+        track_index: usize,
+        is_muted: bool,
+    },
+    SetTrackSolo {
+        track_index: usize,
+        is_solo: bool,
+    },
+    SetMetronome {
+        is_enabled: bool,
+        volume: f32,
+    },
+    SetEmitExternalMidi(bool),
+}
+
+enum HostControl {
+    SelectDevice {
+        generation: u64,
+        device_name: Option<String>,
+        reply: Sender<Result<NativeAudioStatus, NativeError>>,
+    },
+    Shutdown,
+}
+
+/// Thread-safe (`Send + Sync`) native MIDI playback runtime backed by `cpal` + `midir` + `midistage-core`.
+///
+/// The `cpal::Stream` lives on a dedicated control thread, while the real-time audio callback drains
+/// `AudioCommand` via wait-free `try_recv()` and publishes snapshots via non-blocking `try_lock()`.
+pub struct NativeMidiStage {
+    audio_cmd_tx: Sender<AudioCommand>,
+    host_ctrl_tx: Sender<HostControl>,
+    host_thread: Option<JoinHandle<()>>,
+    snapshot: Arc<Mutex<PlayheadSnapshot>>,
+    audio_status: Arc<Mutex<NativeAudioStatus>>,
+    device_switch_gen: Arc<AtomicU64>,
+    midi_router: Mutex<Option<NativeMidiRouter>>,
+}
+
+impl NativeMidiStage {
+    pub fn start(preferred_device: Option<String>) -> Result<Self, NativeError> {
+        let (audio_cmd_tx, audio_cmd_rx) = bounded::<AudioCommand>(256);
+        let (host_ctrl_tx, host_ctrl_rx) = bounded::<HostControl>(32);
+        let (init_tx, init_rx) = bounded::<Result<NativeAudioStatus, NativeError>>(1);
+
+        let initial_snapshot = MidiStageEngine::new(48_000)?.playhead_snapshot();
+        let snapshot = Arc::new(Mutex::new(initial_snapshot));
+        let snapshot_for_thread = Arc::clone(&snapshot);
+
+        // Start optional hardware MIDI router independently (audio never fails just because MIDI failed).
+        let (midi_router, midi_tx) = match NativeMidiRouter::start() {
+            Ok((router, _status)) => {
+                let tx = router.packet_sender();
+                (Some(router), Some(tx))
+            }
+            Err(_) => (None, None),
+        };
+
+        let device_switch_gen = Arc::new(AtomicU64::new(0));
+        let gen_for_thread = Arc::clone(&device_switch_gen);
+
+        let host_thread = thread::Builder::new()
+            .name("midistage-cpal-host".to_owned())
+            .spawn(move || {
+                audio_host_loop(
+                    preferred_device,
+                    audio_cmd_rx,
+                    host_ctrl_rx,
+                    init_tx,
+                    snapshot_for_thread,
+                    midi_tx,
+                    gen_for_thread,
+                );
+            })
+            .map_err(|err| NativeError::Audio(err.to_string()))?;
+
+        let status = init_rx.recv().map_err(|_| NativeError::ChannelClosed)??;
+
+        Ok(Self {
+            audio_cmd_tx,
+            host_ctrl_tx,
+            host_thread: Some(host_thread),
+            snapshot,
+            audio_status: Arc::new(Mutex::new(status)),
+            device_switch_gen,
+            midi_router: Mutex::new(midi_router),
+        })
+    }
+
+    pub fn audio_status(&self) -> NativeAudioStatus {
+        self.audio_status
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or(NativeAudioStatus {
+                is_ready: false,
+                sample_rate: 48_000,
+                device_name: None,
+                attempts: Vec::new(),
+            })
+    }
+
+    pub fn switch_output_device(
+        &self,
+        device_name: Option<String>,
+    ) -> Result<NativeAudioStatus, NativeError> {
+        let generation = self.device_switch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (reply_tx, reply_rx) = bounded(1);
+        self.host_ctrl_tx
+            .send(HostControl::SelectDevice {
+                generation,
+                device_name,
+                reply: reply_tx,
+            })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        let status = reply_rx.recv().map_err(|_| NativeError::ChannelClosed)??;
+        if let Ok(mut guard) = self.audio_status.lock() {
+            *guard = status.clone();
+        }
+        Ok(status)
+    }
+
+    pub fn midi_status(&self) -> NativeMidiStatus {
+        if let Ok(guard) = self.midi_router.lock() {
+            if let Some(router) = guard.as_ref() {
+                return router.status();
+            }
+        }
+        NativeMidiStatus {
+            is_ready: false,
+            active_port_name: None,
+            ports: Vec::new(),
+            attempts: vec![CapabilityAttempt {
+                backend: "tauri-native-midir".to_owned(),
+                is_ok: false,
+                reason: Some("native MIDI router unavailable".to_owned()),
+            }],
+        }
+    }
+
+    pub fn list_midi_ports(&self) -> Result<Vec<NativeMidiPortInfo>, NativeError> {
+        let guard = self
+            .midi_router
+            .lock()
+            .map_err(|_| NativeError::Midi("MIDI router lock poisoned".to_owned()))?;
+        match guard.as_ref() {
+            Some(router) => router.list_ports(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn select_midi_port(&self, port_index: Option<usize>) -> Result<Option<String>, NativeError> {
+        let selected = {
+            let guard = self
+                .midi_router
+                .lock()
+                .map_err(|_| NativeError::Midi("MIDI router lock poisoned".to_owned()))?;
+            match guard.as_ref() {
+                Some(router) => router.select_port(port_index)?,
+                None => return Err(NativeError::Midi("native MIDI router unavailable".to_owned())),
+            }
+        };
+        let _ = self
+            .audio_cmd_tx
+            .send(AudioCommand::SetEmitExternalMidi(selected.is_some()));
+        Ok(selected)
+    }
+
+    pub fn load_midi(&self, bytes: Vec<u8>) -> Result<LoadSummary, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::LoadMidi { bytes, reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn load_score(&self, score: PlaybackScore) -> Result<LoadSummary, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::LoadScore { score, reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn load_soundfont_bytes(&self, bytes: Vec<u8>) -> Result<usize, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::LoadSoundFontFull { bytes, reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn load_soundfont_file(&self, file_path: &Path) -> Result<usize, NativeError> {
+        let bytes = fs::read(file_path)?;
+        self.load_soundfont_bytes(bytes)
+    }
+
+    pub fn clear_soundfont(&self) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::ClearSoundFontFull)
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn load_soundfont_slot(
+        &self,
+        bank: u16,
+        program: u8,
+        bytes: Vec<u8>,
+    ) -> Result<(), NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::LoadSoundFontSlot {
+                bank,
+                program,
+                bytes,
+                reply,
+            })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn unload_soundfont_slot(&self, bank: u16, program: u8) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::UnloadSoundFontSlot { bank, program })
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn play(&self) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::Play)
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn pause(&self) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::Pause)
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn stop(&self) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::Stop)
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn seek_tick(&self, tick: u64) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::SeekTick(tick))
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn seek_seconds(&self, seconds: f64) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::SeekSeconds(seconds))
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn seek_bar_beat(&self, bar: u32, beat: u32) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::SeekBarBeat { bar, beat })
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn set_speed_ratio(&self, ratio: f64) -> Result<(), NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::SetSpeedRatio { ratio, reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn set_transpose(&self, semitones: i8) -> Result<(), NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::SetTranspose { semitones, reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn set_loop_range(&self, range: Option<(u64, u64)>) -> Result<(), NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::SetLoopRange { range, reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn set_track_mute(&self, track_index: usize, is_muted: bool) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::SetTrackMute {
+                track_index,
+                is_muted,
+            })
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn set_track_solo(&self, track_index: usize, is_solo: bool) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::SetTrackSolo {
+                track_index,
+                is_solo,
+            })
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn set_metronome(&self, is_enabled: bool, volume: f32) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::SetMetronome { is_enabled, volume })
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn playhead_snapshot(&self) -> PlayheadSnapshot {
+        self.snapshot
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+}
+
+impl Drop for NativeMidiStage {
+    fn drop(&mut self) {
+        let _ = self.host_ctrl_tx.send(HostControl::Shutdown);
+        if let Some(handle) = self.host_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn audio_host_loop(
+    preferred_device: Option<String>,
+    audio_cmd_rx: Receiver<AudioCommand>,
+    host_ctrl_rx: Receiver<HostControl>,
+    init_tx: Sender<Result<NativeAudioStatus, NativeError>>,
+    snapshot: Arc<Mutex<PlayheadSnapshot>>,
+    midi_tx: Option<Sender<Vec<RawMidiPacket>>>,
+    device_switch_gen: Arc<AtomicU64>,
+) {
+    let mut active_stream: Option<Stream> = match open_output_stream(
+        preferred_device.as_deref(),
+        audio_cmd_rx.clone(),
+        Arc::clone(&snapshot),
+        midi_tx.clone(),
+    ) {
+        Ok((stream, status)) => {
+            let _ = init_tx.send(Ok(status));
+            Some(stream)
+        }
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+
+    while let Ok(ctrl) = host_ctrl_rx.recv() {
+        match ctrl {
+            HostControl::SelectDevice {
+                generation,
+                device_name,
+                reply,
+            } => {
+                // If a newer device switch arrived while queued, skip stale request cleanly.
+                if generation < device_switch_gen.load(Ordering::SeqCst) {
+                    let _ = reply.send(Err(NativeError::Audio(
+                        "superseded by newer device selection".to_owned(),
+                    )));
+                    continue;
+                }
+                // Drop old stream before opening the new device.
+                drop(active_stream.take());
+                match open_output_stream(
+                    device_name.as_deref(),
+                    audio_cmd_rx.clone(),
+                    Arc::clone(&snapshot),
+                    midi_tx.clone(),
+                ) {
+                    Ok((stream, status)) => {
+                        active_stream = Some(stream);
+                        let _ = reply.send(Ok(status));
+                    }
+                    Err(err) => {
+                        // Fall back to default shared output device automatically.
+                        match open_output_stream(
+                            None,
+                            audio_cmd_rx.clone(),
+                            Arc::clone(&snapshot),
+                            midi_tx.clone(),
+                        ) {
+                            Ok((stream, mut status)) => {
+                                status.attempts.insert(
+                                    0,
+                                    CapabilityAttempt {
+                                        backend: "tauri-native-cpal-requested".to_owned(),
+                                        is_ok: false,
+                                        reason: Some(err.to_string()),
+                                    },
+                                );
+                                active_stream = Some(stream);
+                                let _ = reply.send(Ok(status));
+                            }
+                            Err(fallback_err) => {
+                                let _ = reply.send(Err(fallback_err));
+                            }
+                        }
+                    }
+                }
+            }
+            HostControl::Shutdown => {
+                drop(active_stream.take());
+                break;
+            }
+        }
+    }
+}
+
+fn open_output_stream(
+    preferred_name: Option<&str>,
+    cmd_rx: Receiver<AudioCommand>,
+    snapshot: Arc<Mutex<PlayheadSnapshot>>,
+    midi_tx: Option<Sender<Vec<RawMidiPacket>>>,
+) -> Result<(Stream, NativeAudioStatus), NativeError> {
+    let host = cpal::default_host();
+    let mut attempts = Vec::new();
+
+    let selected_device = if let Some(target_name) = preferred_name {
+        let matched = host.output_devices().ok().and_then(|mut iter| {
+            iter.find(|d| d.name().ok().as_deref() == Some(target_name))
+        });
+        match matched {
+            Some(dev) => Some(dev),
+            None => {
+                attempts.push(CapabilityAttempt {
+                    backend: "tauri-native-cpal-preferred".to_owned(),
+                    is_ok: false,
+                    reason: Some(format!("preferred output device not found: {target_name}")),
+                });
+                host.default_output_device()
+            }
+        }
+    } else {
+        host.default_output_device()
+    };
+
+    let device = selected_device
+        .ok_or_else(|| NativeError::Audio("no system audio output device available".to_owned()))?;
+    let device_name = device.name().ok();
+    let supported = device
+        .default_output_config()
+        .map_err(|err| NativeError::Audio(err.to_string()))?;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let sample_rate = config.sample_rate.0;
+    let channels = usize::from(config.channels.max(1));
+
+    let engine = MidiStageEngine::new(sample_rate)?;
+    let stream = build_typed_stream(
+        &device,
+        &config,
+        sample_format,
+        channels,
+        engine,
+        cmd_rx,
+        snapshot,
+        midi_tx,
+    )?;
+
+    stream
+        .play()
+        .map_err(|err| NativeError::Audio(err.to_string()))?;
+
+    attempts.push(CapabilityAttempt {
+        backend: "tauri-native-cpal".to_owned(),
+        is_ok: true,
+        reason: None,
+    });
+
+    Ok((
+        stream,
+        NativeAudioStatus {
+            is_ready: true,
+            sample_rate,
+            device_name,
+            attempts,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_typed_stream(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    sample_format: SampleFormat,
+    channels: usize,
+    mut engine: MidiStageEngine,
+    cmd_rx: Receiver<AudioCommand>,
+    snapshot: Arc<Mutex<PlayheadSnapshot>>,
+    midi_tx: Option<Sender<Vec<RawMidiPacket>>>,
+) -> Result<Stream, NativeError> {
+    let mut left = vec![0.0_f32; 1024];
+    let mut right = vec![0.0_f32; 1024];
+    let err_fn = |err| {
+        eprintln!("[midistage] cpal audio stream error: {err}");
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [f32], _| {
+                    let frames = data.len() / channels;
+                    if frames == 0 {
+                        return;
+                    }
+                    ensure_buffers(&mut left, &mut right, frames);
+                    process_audio_block(
+                        &mut engine,
+                        &cmd_rx,
+                        &snapshot,
+                        midi_tx.as_ref(),
+                        &mut left[..frames],
+                        &mut right[..frames],
+                    );
+                    write_interleaved_f32(data, channels, &left[..frames], &right[..frames]);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|err| NativeError::Audio(err.to_string()))?,
+        SampleFormat::I16 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [i16], _| {
+                    let frames = data.len() / channels;
+                    if frames == 0 {
+                        return;
+                    }
+                    ensure_buffers(&mut left, &mut right, frames);
+                    process_audio_block(
+                        &mut engine,
+                        &cmd_rx,
+                        &snapshot,
+                        midi_tx.as_ref(),
+                        &mut left[..frames],
+                        &mut right[..frames],
+                    );
+                    for f in 0..frames {
+                        let l_i16 = (left[f].clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+                        let r_i16 = (right[f].clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+                        let base = f * channels;
+                        data[base] = l_i16;
+                        if channels > 1 {
+                            data[base + 1] = r_i16;
+                        }
+                        for ch in 2..channels {
+                            data[base + ch] = 0;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|err| NativeError::Audio(err.to_string()))?,
+        SampleFormat::U16 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [u16], _| {
+                    let frames = data.len() / channels;
+                    if frames == 0 {
+                        return;
+                    }
+                    ensure_buffers(&mut left, &mut right, frames);
+                    process_audio_block(
+                        &mut engine,
+                        &cmd_rx,
+                        &snapshot,
+                        midi_tx.as_ref(),
+                        &mut left[..frames],
+                        &mut right[..frames],
+                    );
+                    for f in 0..frames {
+                        let l_u16 = ((left[f].clamp(-1.0, 1.0) * 0.5 + 0.5) * f32::from(u16::MAX))
+                            as u16;
+                        let r_u16 = ((right[f].clamp(-1.0, 1.0) * 0.5 + 0.5) * f32::from(u16::MAX))
+                            as u16;
+                        let base = f * channels;
+                        data[base] = l_u16;
+                        if channels > 1 {
+                            data[base + 1] = r_u16;
+                        }
+                        for ch in 2..channels {
+                            data[base + ch] = u16::MAX / 2;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|err| NativeError::Audio(err.to_string()))?,
+        other => {
+            return Err(NativeError::Audio(format!(
+                "unsupported cpal output sample format: {other:?}"
+            )));
+        }
+    };
+
+    Ok(stream)
+}
+
+#[inline]
+fn ensure_buffers(left: &mut Vec<f32>, right: &mut Vec<f32>, frames: usize) {
+    if left.len() < frames {
+        left.resize(frames, 0.0);
+    }
+    if right.len() < frames {
+        right.resize(frames, 0.0);
+    }
+}
+
+fn process_audio_block(
+    engine: &mut MidiStageEngine,
+    cmd_rx: &Receiver<AudioCommand>,
+    snapshot: &Arc<Mutex<PlayheadSnapshot>>,
+    midi_tx: Option<&Sender<Vec<RawMidiPacket>>>,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    // Non-blocking drain of pending commands.
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            AudioCommand::LoadMidi { bytes, reply } => {
+                let _ = reply.send(engine.load_midi(&bytes).map_err(NativeError::from));
+            }
+            AudioCommand::LoadScore { score, reply } => {
+                let _ = reply.send(engine.load_score(&score).map_err(NativeError::from));
+            }
+            AudioCommand::LoadSoundFontFull { bytes, reply } => {
+                let _ = reply.send(
+                    engine
+                        .load_soundfont_full(&bytes)
+                        .map_err(NativeError::from),
+                );
+            }
+            AudioCommand::ClearSoundFontFull => engine.clear_soundfont_full(),
+            AudioCommand::LoadSoundFontSlot {
+                bank,
+                program,
+                bytes,
+                reply,
+            } => {
+                let _ = reply.send(
+                    engine
+                        .load_soundfont_slot(bank, program, &bytes)
+                        .map_err(NativeError::from),
+                );
+            }
+            AudioCommand::UnloadSoundFontSlot { bank, program } => {
+                engine.unload_soundfont_slot(bank, program);
+            }
+            AudioCommand::Play => engine.play(),
+            AudioCommand::Pause => engine.pause(),
+            AudioCommand::Stop => engine.stop(),
+            AudioCommand::SeekTick(tick) => engine.seek_tick(tick),
+            AudioCommand::SeekSeconds(sec) => engine.seek_seconds(sec),
+            AudioCommand::SeekBarBeat { bar, beat } => engine.seek_bar_beat(bar, beat),
+            AudioCommand::SetSpeedRatio { ratio, reply } => {
+                let _ = reply.send(engine.set_speed_ratio(ratio).map_err(NativeError::from));
+            }
+            AudioCommand::SetTranspose { semitones, reply } => {
+                let _ = reply.send(engine.set_transpose(semitones).map_err(NativeError::from));
+            }
+            AudioCommand::SetLoopRange { range, reply } => {
+                let _ = reply.send(engine.set_loop_range(range).map_err(NativeError::from));
+            }
+            AudioCommand::SetTrackMute {
+                track_index,
+                is_muted,
+            } => engine.set_track_mute(track_index, is_muted),
+            AudioCommand::SetTrackSolo {
+                track_index,
+                is_solo,
+            } => engine.set_track_solo(track_index, is_solo),
+            AudioCommand::SetMetronome { is_enabled, volume } => {
+                engine.set_metronome(is_enabled, volume);
+            }
+            AudioCommand::SetEmitExternalMidi(enabled) => {
+                engine.set_emit_external_midi(enabled);
+            }
+        }
+    }
+
+    engine.render_stereo(left, right);
+
+    if let Some(tx) = midi_tx {
+        let packets = engine.drain_external_midi();
+        if !packets.is_empty() {
+            let _ = tx.try_send(packets);
+        }
+    }
+
+    // Non-blocking snapshot publish: skip if UI thread is momentarily reading.
+    if let Ok(mut guard) = snapshot.try_lock() {
+        *guard = engine.playhead_snapshot();
+    }
+}
+
+fn write_interleaved_f32(data: &mut [f32], channels: usize, left: &[f32], right: &[f32]) {
+    let frames = left.len();
+    for f in 0..frames {
+        let base = f * channels;
+        data[base] = left[f];
+        if channels > 1 {
+            data[base + 1] = right[f];
+        }
+        for ch in 2..channels {
+            data[base + ch] = 0.0;
+        }
+    }
+}

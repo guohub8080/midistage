@@ -1,0 +1,45 @@
+[project]
+conventions = ["ts-pkg", "verdaccio-local"]
+
+# exdevai 治理配置（由 `exdevai init` 生成；未写的键一律使用内置默认值）
+
+[agents]
+root_max_lines = 180       # 根 AGENTS.md 行数上限
+root_max_bytes = 16384     # 根 AGENTS.md LF 规范化字节上限
+sub_max_lines = 100        # 子目录 AGENTS.md 行数上限
+sub_max_bytes = 8192       # 子目录 AGENTS.md LF 规范化字节上限
+skip_dirs = ["node_modules", "dev_temp", "target", "dist", "dist-playground", ".git", "__pycache__", ".venv", "vendor"]
+
+[guards]
+require_dev_temp_ignore = true   # 校验 .gitignore 含 dev_temp/ 且 git 未跟踪 dev_temp 任何文件
+block_ai_push = true             # hook pre-push / agent-guard 拦截 git push
+block_tmp_paths = true           # hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入
+rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode", "rust-no-unwrap", "rust-path-stdlib", "rust-sccache-probe", "ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish", "ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import", "ts-path-stdlib", "ts-pkg-verdaccio"]   # --preset rust,ts-pkg（exdevai rules list 查看）
+
+[verify.docs]
+steps = [
+  { cmd = "exdevai check" },
+]
+
+[verify.rust]
+steps = [
+  { cmd = "cargo clippy --all-targets -- -D warnings" },
+  { cmd = "cargo test" },
+]
+
+[verify.wasm]
+steps = [
+  { cmd = "cargo build --profile wasm-release --target wasm32-unknown-unknown -p midistage-wasm" },
+]
+
+[verify.ts]
+steps = [
+  { cmd = "pnpm exec eslint ." },
+  { cmd = "pnpm exec tsc --noEmit" },
+  { cmd = "pnpm --filter midistage test" },
+]
+
+[verify.pack]
+steps = [
+  { dir = "packages/midistage", cmd = "npm pack --dry-run" },
+]

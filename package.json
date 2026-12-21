@@ -1,0 +1,22 @@
+{
+  "name": "midistage-workspace",
+  "private": true,
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "build:wasm": "cargo build --profile wasm-release --target wasm32-unknown-unknown -p midistage-wasm",
+    "build:ts": "pnpm --filter midistage build",
+    "build": "pnpm run build:wasm && pnpm run build:ts",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test:ts": "pnpm --filter midistage test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "eslint": "^9.22.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vitest": "^3.0.9"
+  }
+}

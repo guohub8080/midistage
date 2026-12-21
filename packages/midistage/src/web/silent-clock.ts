@@ -1,0 +1,345 @@
+import { defaultTo } from "es-toolkit/compat"
+import { isNil, isNotNil } from "es-toolkit/predicate"
+
+import type {
+  BarBeatTarget,
+  LoadSummary,
+  LoopRangeOptions,
+  MetronomeOptions,
+  PlaybackScore,
+  PlayheadListener,
+  PlayheadSnapshot,
+  SoundFontSlotTarget,
+  TrackMuteOptions,
+  TrackSoloOptions,
+} from "../types.js"
+
+/**
+ * Priority-3 silent clock fallback: advances timeline and playhead cursor without crashing
+ * when neither Tauri native audio nor Web Audio/WASM AudioWorklet is available.
+ */
+export class SilentClockBackend {
+  #isPlaying = false
+  #ppqn = 480
+  #bpm = 120
+  #numerator = 4
+  #denominator = 4
+  #durationTicks = 0
+  #durationSeconds = 0
+  #currentSeconds = 0
+  #lastAdvanceMs = 0
+  #speedRatio = 1
+  #transpose = 0
+  #isLoopEnabled = false
+  #loopStartTick = 0
+  #loopEndTick = 0
+  #timerId: ReturnType<typeof setInterval> | undefined = void 0
+  readonly #listeners = new Set<PlayheadListener>()
+
+  async loadMidi(bytes: Uint8Array): Promise<LoadSummary> {
+    if (bytes.byteLength === 0) {
+      throw new Error("empty MIDI input")
+    }
+    this.#resetState({
+      ppqn: 480,
+      bpm: 120,
+      numerator: 4,
+      denominator: 4,
+      durationTicks: 1920,
+    })
+    return {
+      ppqn: this.#ppqn,
+      durationTicks: this.#durationTicks,
+      durationSeconds: this.#durationSeconds,
+      tracks: [],
+      requiredPrograms: [],
+    }
+  }
+
+  async loadScore(score: PlaybackScore): Promise<LoadSummary> {
+    const ppqn = score.ppqn > 0 ? score.ppqn : 480
+    const firstTempo = score.tempoEvents?.[0]
+    const bpm = isNotNil(firstTempo) && firstTempo.bpm > 0 ? firstTempo.bpm : 120
+    const firstSig = score.timeSignatures?.[0]
+    const numerator = isNotNil(firstSig) && firstSig.numerator > 0 ? firstSig.numerator : 4
+    const denominator = isNotNil(firstSig) && firstSig.denominator > 0 ? firstSig.denominator : 4
+
+    let maxTick = 0
+    for (const track of score.tracks) {
+      for (const note of track.notes) {
+        const end = note.startTick + note.durationTicks
+        if (end > maxTick) {
+          maxTick = end
+        }
+      }
+    }
+
+    this.#resetState({
+      ppqn,
+      bpm,
+      numerator,
+      denominator,
+      durationTicks: maxTick,
+    })
+
+    const tracks = []
+    for (let idx = 0; idx < score.tracks.length; idx += 1) {
+      const track = score.tracks[idx]
+      if (isNil(track)) {
+        continue
+      }
+      tracks.push({
+        trackIndex: idx,
+        name: defaultTo(track.name, `Track ${idx + 1}`),
+        channels: [defaultTo(track.defaultChannel, 0)],
+        noteCount: track.notes.length,
+        isMuted: false,
+        isSolo: false,
+      })
+    }
+
+    return {
+      ppqn: this.#ppqn,
+      durationTicks: this.#durationTicks,
+      durationSeconds: this.#durationSeconds,
+      tracks,
+      requiredPrograms: [],
+    }
+  }
+
+  async loadSoundFontFull(_bytes: Uint8Array): Promise<void> {
+    // Silent clock does not synthesize audio.
+  }
+
+  async clearSoundFontFull(): Promise<void> {
+    // Silent clock does not synthesize audio.
+  }
+
+  async loadSoundFontSlot(_slot: SoundFontSlotTarget): Promise<void> {
+    // Silent clock does not synthesize audio.
+  }
+
+  async unloadSoundFontSlot(_slot: { bank: number; program: number }): Promise<void> {
+    // Silent clock does not synthesize audio.
+  }
+
+  async play(): Promise<void> {
+    if (this.#isPlaying) {
+      return
+    }
+    if (this.#durationSeconds > 0 && this.#currentSeconds >= this.#durationSeconds) {
+      this.#currentSeconds = 0
+    }
+    this.#isPlaying = true
+    this.#lastAdvanceMs = Date.now()
+    this.#startTicker()
+    this.#emit()
+  }
+
+  async pause(): Promise<void> {
+    this.#advanceClock()
+    this.#isPlaying = false
+    this.#stopTicker()
+    this.#emit()
+  }
+
+  async stop(): Promise<void> {
+    this.#isPlaying = false
+    this.#stopTicker()
+    this.#currentSeconds = 0
+    this.#emit()
+  }
+
+  async seekTick(tick: number): Promise<void> {
+    const clamped = Math.max(0, Math.min(tick, this.#durationTicks))
+    this.#currentSeconds = this.#tickToSeconds(clamped)
+    this.#lastAdvanceMs = Date.now()
+    this.#emit()
+  }
+
+  async seekSeconds(seconds: number): Promise<void> {
+    const clamped = Math.max(0, Math.min(seconds, this.#durationSeconds))
+    this.#currentSeconds = clamped
+    this.#lastAdvanceMs = Date.now()
+    this.#emit()
+  }
+
+  async seekBarBeat(target: BarBeatTarget): Promise<void> {
+    const beatTicks = Math.max(1, Math.floor((this.#ppqn * 4) / this.#denominator))
+    const barTicks = beatTicks * this.#numerator
+    const tick = Math.max(0, target.bar - 1) * barTicks + Math.max(0, target.beat - 1) * beatTicks
+    await this.seekTick(tick)
+  }
+
+  async setSpeedRatio(ratio: number): Promise<void> {
+    if (!Number.isFinite(ratio) || ratio < 0.1 || ratio > 4) {
+      throw new Error(`invalid speed ratio: ${ratio}`)
+    }
+    this.#advanceClock()
+    this.#speedRatio = ratio
+    this.#emit()
+  }
+
+  async setTranspose(semitones: number): Promise<void> {
+    if (semitones < -48 || semitones > 48) {
+      throw new Error(`invalid transpose semitones: ${semitones}`)
+    }
+    this.#transpose = Math.trunc(semitones)
+    this.#emit()
+  }
+
+  async setLoopRange(range?: LoopRangeOptions): Promise<void> {
+    if (isNil(range)) {
+      this.#isLoopEnabled = false
+      this.#loopStartTick = 0
+      this.#loopEndTick = 0
+      this.#emit()
+      return
+    }
+    if (range.startTick >= range.endTick) {
+      throw new Error("loop startTick must be less than endTick")
+    }
+    this.#isLoopEnabled = true
+    this.#loopStartTick = range.startTick
+    this.#loopEndTick = range.endTick
+    this.#emit()
+  }
+
+  async setTrackMute(_options: TrackMuteOptions): Promise<void> {
+    // No audio output in silent clock mode.
+  }
+
+  async setTrackSolo(_options: TrackSoloOptions): Promise<void> {
+    // No audio output in silent clock mode.
+  }
+
+  async setMetronome(_options: MetronomeOptions): Promise<void> {
+    // No audio output in silent clock mode.
+  }
+
+  async getPlayhead(): Promise<PlayheadSnapshot> {
+    this.#advanceClock()
+    return this.#snapshot()
+  }
+
+  subscribePlayhead(listener: PlayheadListener): () => void {
+    this.#listeners.add(listener)
+    return () => {
+      this.#listeners.delete(listener)
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.#isPlaying = false
+    this.#stopTicker()
+    this.#listeners.clear()
+  }
+
+  #resetState(args: {
+    ppqn: number
+    bpm: number
+    numerator: number
+    denominator: number
+    durationTicks: number
+  }): void {
+    this.#isPlaying = false
+    this.#stopTicker()
+    this.#ppqn = args.ppqn
+    this.#bpm = args.bpm
+    this.#numerator = args.numerator
+    this.#denominator = args.denominator
+    this.#durationTicks = args.durationTicks
+    this.#durationSeconds = this.#tickToSeconds(args.durationTicks)
+    this.#currentSeconds = 0
+    this.#isLoopEnabled = false
+    this.#loopStartTick = 0
+    this.#loopEndTick = 0
+  }
+
+  #tickToSeconds(tick: number): number {
+    return (tick * 60) / (this.#bpm * this.#ppqn)
+  }
+
+  #secondsToTick(seconds: number): number {
+    return Math.floor((seconds * this.#bpm * this.#ppqn) / 60)
+  }
+
+  #advanceClock(): void {
+    if (!this.#isPlaying) {
+      return
+    }
+    const now = Date.now()
+    const elapsedSec = Math.max(0, (now - this.#lastAdvanceMs) / 1000) * this.#speedRatio
+    this.#lastAdvanceMs = now
+    this.#currentSeconds += elapsedSec
+
+    if (this.#isLoopEnabled) {
+      const loopStartSec = this.#tickToSeconds(this.#loopStartTick)
+      const loopEndSec = this.#tickToSeconds(this.#loopEndTick)
+      const loopLen = loopEndSec - loopStartSec
+      if (loopLen > 0 && this.#currentSeconds >= loopEndSec) {
+        this.#currentSeconds = loopStartSec + ((this.#currentSeconds - loopStartSec) % loopLen)
+      }
+    } else if (this.#durationSeconds > 0 && this.#currentSeconds >= this.#durationSeconds) {
+      this.#currentSeconds = this.#durationSeconds
+      this.#isPlaying = false
+      this.#stopTicker()
+    }
+  }
+
+  #snapshot(): PlayheadSnapshot {
+    const tick = this.#secondsToTick(this.#currentSeconds)
+    const beatTicks = Math.max(1, Math.floor((this.#ppqn * 4) / this.#denominator))
+    const barTicks = beatTicks * this.#numerator
+    const bar = Math.floor(tick / barTicks) + 1
+    const tickInBar = tick % barTicks
+    const beat = Math.floor(tickInBar / beatTicks) + 1
+    const beatFraction = (tickInBar % beatTicks) / beatTicks
+
+    return {
+      isPlaying: this.#isPlaying,
+      seconds: this.#currentSeconds,
+      tick,
+      bar,
+      beat,
+      beatFraction,
+      numerator: this.#numerator,
+      denominator: this.#denominator,
+      durationTicks: this.#durationTicks,
+      durationSeconds: this.#durationSeconds,
+      speedRatio: this.#speedRatio,
+      transpose: this.#transpose,
+      isLoopEnabled: this.#isLoopEnabled,
+      loopStartTick: this.#loopStartTick,
+      loopEndTick: this.#loopEndTick,
+      activeNoteIds: [],
+    }
+  }
+
+  #startTicker(): void {
+    if (isNotNil(this.#timerId)) {
+      return
+    }
+    this.#timerId = setInterval(() => {
+      this.#advanceClock()
+      this.#emit()
+    }, 33)
+  }
+
+  #stopTicker(): void {
+    if (isNotNil(this.#timerId)) {
+      clearInterval(this.#timerId)
+      this.#timerId = void 0
+    }
+  }
+
+  #emit(): void {
+    if (this.#listeners.size === 0) {
+      return
+    }
+    const snap = this.#snapshot()
+    for (const listener of this.#listeners) {
+      listener(snap)
+    }
+  }
+}

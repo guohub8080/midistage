@@ -1,0 +1,18 @@
+[package]
+name = "midistage-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Single-thread zero-wasm-bindgen C-ABI WebAssembly shell for midistage AudioWorklet"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+midistage-core = { path = "../midistage-core" }
+serde.workspace = true
+serde_json.workspace = true

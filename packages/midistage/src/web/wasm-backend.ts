@@ -1,0 +1,378 @@
+import { defaultTo, has } from "es-toolkit/compat"
+import { isFunction, isNil, isNotNil } from "es-toolkit/predicate"
+
+import { createDeferred, toErrorMessage } from "../runtime.js"
+import type { Deferred } from "../runtime.js"
+import type {
+  BarBeatTarget,
+  LoadSummary,
+  LoopRangeOptions,
+  MetronomeOptions,
+  PlaybackScore,
+  PlayheadListener,
+  PlayheadSnapshot,
+  SoundFontSlotTarget,
+  TrackMuteOptions,
+  TrackSoloOptions,
+  WebPlayerOptions,
+} from "../types.js"
+import { MIDISTAGE_WORKLET_PROCESSOR_NAME } from "../constants.js"
+
+const DEFAULT_PROBE_TIMEOUT_MS = 3000
+
+interface WorkletIncomingMessage {
+  type: string
+  id?: number
+  isOk?: boolean
+  result?: unknown
+  error?: string
+  json?: string
+  buffer?: ArrayBuffer
+  message?: string
+}
+
+export interface WebWasmBackendInitOptions extends WebPlayerOptions {
+  onMidiOutBatch?: (buffer: ArrayBuffer) => void
+}
+
+/**
+ * Single-thread WASM AudioWorklet backend using only `MessagePort` + Transferable `ArrayBuffer`.
+ * Requires no COOP/COEP cross-origin isolation headers and zero native desktop packages.
+ */
+export class WebWasmBackend {
+  readonly #audioContext: AudioContext
+  readonly #shouldCloseAudioContext: boolean
+  readonly #workletNode: AudioWorkletNode
+  readonly #listeners = new Set<PlayheadListener>()
+  readonly #pending = new Map<number, Deferred<unknown>>()
+  readonly #onMidiOutBatch?: (buffer: ArrayBuffer) => void
+  #nextRpcId = 1
+
+  private constructor(args: {
+    audioContext: AudioContext
+    shouldCloseAudioContext: boolean
+    workletNode: AudioWorkletNode
+    onMidiOutBatch?: (buffer: ArrayBuffer) => void
+  }) {
+    this.#audioContext = args.audioContext
+    this.#shouldCloseAudioContext = args.shouldCloseAudioContext
+    this.#workletNode = args.workletNode
+    this.#onMidiOutBatch = args.onMidiOutBatch
+
+    this.#workletNode.port.onmessage = (event: MessageEvent<WorkletIncomingMessage>) => {
+      this.#handleIncoming(event.data)
+    }
+    this.#workletNode.port.onmessageerror = () => {
+      this.#rejectAllPending(new Error("messageerror on midistage-worklet (main side)"))
+    }
+  }
+
+  static async create(options: WebWasmBackendInitOptions): Promise<WebWasmBackend> {
+    if (!has(globalThis, "AudioContext") && !has(globalThis, "webkitAudioContext")) {
+      throw new Error("Web Audio AudioContext is unavailable in this runtime")
+    }
+    if (!has(globalThis, "AudioWorkletNode")) {
+      throw new Error("AudioWorkletNode is unavailable in this runtime")
+    }
+    if (!has(globalThis, "WebAssembly")) {
+      throw new Error("WebAssembly is unavailable in this runtime")
+    }
+
+    const shouldCloseAudioContext = isNil(options.audioContext)
+    const audioContext = isNotNil(options.audioContext)
+      ? options.audioContext
+      : new globalThis.AudioContext()
+
+    try {
+      const workletUrl = defaultTo(
+        options.workletUrl,
+        new URL("./worklet.js", import.meta.url),
+      )
+      await audioContext.audioWorklet.addModule(
+        workletUrl instanceof URL ? workletUrl.toString() : workletUrl,
+      )
+
+      const wasmBuffer = await resolveWasmBytes(options)
+
+      const workletNode = new globalThis.AudioWorkletNode(
+        audioContext,
+        MIDISTAGE_WORKLET_PROCESSOR_NAME,
+        {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        },
+      )
+      workletNode.connect(audioContext.destination)
+
+      const backend = new WebWasmBackend({
+        audioContext,
+        shouldCloseAudioContext,
+        workletNode,
+        onMidiOutBatch: options.onMidiOutBatch,
+      })
+
+      // Explicit startup probe to catch Chromium/ChromeOS worklet boot hangs fast.
+      const timeoutMs = defaultTo(options.probeTimeoutMs, DEFAULT_PROBE_TIMEOUT_MS)
+      await backend.#probeWithTimeout(timeoutMs)
+
+      // Transfer WASM bytes once into the AudioWorklet linear memory (zero redundant copies).
+      await backend.#call({
+        command: "init-wasm",
+        payload: { wasmBuffer },
+        transfer: [wasmBuffer],
+      })
+
+      return backend
+    } catch (error: unknown) {
+      if (shouldCloseAudioContext) {
+        await audioContext.close().catch(() => void 0)
+      }
+      throw new Error(`web-wasm-worklet init failed: ${toErrorMessage(error)}`)
+    }
+  }
+
+  async loadMidi(bytes: Uint8Array): Promise<LoadSummary> {
+    const copy = bytes.slice()
+    const result = await this.#call({
+      command: "load-midi",
+      payload: { buffer: copy.buffer },
+      transfer: [copy.buffer],
+    })
+    return result as LoadSummary
+  }
+
+  async loadScore(score: PlaybackScore): Promise<LoadSummary> {
+    const result = await this.#call({
+      command: "load-score",
+      payload: score,
+    })
+    return result as LoadSummary
+  }
+
+  async loadSoundFontFull(bytes: Uint8Array): Promise<void> {
+    const copy = bytes.slice()
+    await this.#call({
+      command: "load-sf2-full",
+      payload: { buffer: copy.buffer },
+      transfer: [copy.buffer],
+    })
+  }
+
+  async clearSoundFontFull(): Promise<void> {
+    await this.#call({ command: "clear-sf2-full" })
+  }
+
+  async loadSoundFontSlot(slot: SoundFontSlotTarget): Promise<void> {
+    const copy = slot.bytes.slice()
+    await this.#call({
+      command: "load-sf2-slot",
+      payload: { bank: slot.bank, program: slot.program, buffer: copy.buffer },
+      transfer: [copy.buffer],
+    })
+  }
+
+  async unloadSoundFontSlot(slot: { bank: number; program: number }): Promise<void> {
+    await this.#call({
+      command: "unload-sf2-slot",
+      payload: slot,
+    })
+  }
+
+  async play(): Promise<void> {
+    if (this.#audioContext.state === "suspended") {
+      await this.#audioContext.resume()
+    }
+    await this.#call({ command: "play" })
+  }
+
+  async pause(): Promise<void> {
+    await this.#call({ command: "pause" })
+  }
+
+  async stop(): Promise<void> {
+    await this.#call({ command: "stop" })
+  }
+
+  async seekTick(tick: number): Promise<void> {
+    await this.#call({ command: "seek-tick", payload: { tick } })
+  }
+
+  async seekSeconds(seconds: number): Promise<void> {
+    await this.#call({ command: "seek-seconds", payload: { seconds } })
+  }
+
+  async seekBarBeat(target: BarBeatTarget): Promise<void> {
+    await this.#call({ command: "seek-bar-beat", payload: target })
+  }
+
+  async setSpeedRatio(ratio: number): Promise<void> {
+    await this.#call({ command: "set-speed-ratio", payload: { ratio } })
+  }
+
+  async setTranspose(semitones: number): Promise<void> {
+    await this.#call({ command: "set-transpose", payload: { semitones } })
+  }
+
+  async setLoopRange(range?: LoopRangeOptions): Promise<void> {
+    if (isNil(range)) {
+      await this.#call({ command: "set-loop-range", payload: { isEnabled: false } })
+      return
+    }
+    await this.#call({
+      command: "set-loop-range",
+      payload: {
+        isEnabled: true,
+        startTick: range.startTick,
+        endTick: range.endTick,
+      },
+    })
+  }
+
+  async setTrackMute(options: TrackMuteOptions): Promise<void> {
+    await this.#call({ command: "set-track-mute", payload: options })
+  }
+
+  async setTrackSolo(options: TrackSoloOptions): Promise<void> {
+    await this.#call({ command: "set-track-solo", payload: options })
+  }
+
+  async setMetronome(options: MetronomeOptions): Promise<void> {
+    await this.#call({
+      command: "set-metronome",
+      payload: {
+        isEnabled: options.isEnabled,
+        volume: defaultTo(options.volume, 0.8),
+      },
+    })
+  }
+
+  async setEmitExternalMidi(isEnabled: boolean): Promise<void> {
+    await this.#call({
+      command: "set-emit-external-midi",
+      payload: { isEnabled },
+    })
+  }
+
+  async getPlayhead(): Promise<PlayheadSnapshot> {
+    const result = await this.#call({ command: "get-playhead" })
+    return result as PlayheadSnapshot
+  }
+
+  subscribePlayhead(listener: PlayheadListener): () => void {
+    this.#listeners.add(listener)
+    return () => {
+      this.#listeners.delete(listener)
+    }
+  }
+
+  async dispose(): Promise<void> {
+    await this.#call({ command: "dispose" }).catch(() => void 0)
+    this.#workletNode.disconnect()
+    this.#workletNode.port.close()
+    this.#listeners.clear()
+    this.#rejectAllPending(new Error("WebWasmBackend disposed"))
+    if (this.#shouldCloseAudioContext) {
+      await this.#audioContext.close().catch(() => void 0)
+    }
+  }
+
+  async #probeWithTimeout(timeoutMs: number): Promise<void> {
+    const timeoutDeferred = createDeferred<void>()
+    const timer = setTimeout(() => {
+      timeoutDeferred.reject(
+        new Error(`worklet_probe_timeout: AudioWorklet did not respond within ${timeoutMs} ms`),
+      )
+    }, timeoutMs)
+
+    try {
+      await Promise.race([this.#call({ command: "probe" }), timeoutDeferred.promise])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  #call(args: {
+    command: string
+    payload?: unknown
+    transfer?: Transferable[]
+  }): Promise<unknown> {
+    const id = this.#nextRpcId
+    this.#nextRpcId += 1
+    const deferred = createDeferred<unknown>()
+    this.#pending.set(id, deferred)
+    const msg = {
+      id,
+      command: args.command,
+      payload: args.payload,
+    }
+    if (isNotNil(args.transfer) && args.transfer.length > 0) {
+      this.#workletNode.port.postMessage(msg, args.transfer)
+    } else {
+      this.#workletNode.port.postMessage(msg)
+    }
+    return deferred.promise
+  }
+
+  #handleIncoming(msg: WorkletIncomingMessage): void {
+    if (msg.type === "reply" && isNotNil(msg.id)) {
+      const pending = this.#pending.get(msg.id)
+      if (isNil(pending)) {
+        return
+      }
+      this.#pending.delete(msg.id)
+      if (msg.isOk === true) {
+        pending.resolve(msg.result)
+      } else {
+        pending.reject(new Error(defaultTo(msg.error, "worklet command failed")))
+      }
+      return
+    }
+
+    if (msg.type === "midi-out" && isNotNil(msg.buffer) && isFunction(this.#onMidiOutBatch)) {
+      this.#onMidiOutBatch(msg.buffer)
+      return
+    }
+
+    if (msg.type === "playhead" && isNotNil(msg.json) && this.#listeners.size > 0) {
+      try {
+        const snapshot = JSON.parse(msg.json) as PlayheadSnapshot
+        for (const listener of this.#listeners) {
+          listener(snapshot)
+        }
+      } catch {
+        // Ignore malformed snapshot frame.
+      }
+    }
+  }
+
+  #rejectAllPending(error: Error): void {
+    for (const pending of this.#pending.values()) {
+      pending.reject(error)
+    }
+    this.#pending.clear()
+  }
+}
+
+async function resolveWasmBytes(options: WebPlayerOptions): Promise<ArrayBuffer> {
+  if (isNotNil(options.wasmBytes)) {
+    if (options.wasmBytes instanceof ArrayBuffer) {
+      return options.wasmBytes.slice(0)
+    }
+    return options.wasmBytes.slice().buffer
+  }
+
+  const wasmUrl = defaultTo(
+    options.wasmUrl,
+    new URL("./wasm/midistage_wasm.wasm", import.meta.url),
+  )
+  const fetchImpl = globalThis.fetch
+  if (!isFunction(fetchImpl)) {
+    throw new Error("fetch is unavailable to load midistage_wasm.wasm")
+  }
+  const response = await fetchImpl(wasmUrl)
+  if (!response.ok) {
+    throw new Error(`failed to fetch midistage_wasm.wasm (${response.status})`)
+  }
+  return response.arrayBuffer()
+}

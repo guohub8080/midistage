@@ -1,0 +1,49 @@
+import fs from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+
+const currentDir = path.dirname(fileURLToPath(import.meta.url))
+const pkgRoot = path.resolve(currentDir, "..")
+const repoRoot = path.resolve(pkgRoot, "..", "..")
+const distDir = path.join(pkgRoot, "dist")
+const wasmDestDir = path.join(distDir, "wasm")
+const wasmSrcPath = path.join(
+  repoRoot,
+  "target",
+  "wasm32-unknown-unknown",
+  "wasm-release",
+  "midistage_wasm.wasm",
+)
+const wasmDestPath = path.join(wasmDestDir, "midistage_wasm.wasm")
+
+// 1. Copy compiled WASM binary into dist/wasm/ when built.
+if (fs.existsSync(wasmSrcPath)) {
+  // eslint-disable-next-line @typescript-eslint/naming-convention -- Node.js fs.mkdirSync option name is fixed by stdlib
+  fs.mkdirSync(wasmDestDir, { recursive: true })
+  fs.copyFileSync(wasmSrcPath, wasmDestPath)
+  const sizeKb = (fs.statSync(wasmDestPath).size / 1024).toFixed(1)
+  console.log(`[midistage postbuild] Copied midistage_wasm.wasm (${sizeKb} KB)`)
+} else {
+  console.warn(
+    `[midistage postbuild] WASM artifact not found at ${wasmSrcPath}; run "pnpm run build:wasm" to bundle .wasm`,
+  )
+}
+
+// 2. Enforce Pure Packaging contract on dist/web.js and dist/worklet.js.
+const webBundlePath = path.join(distDir, "web.js")
+const workletBundlePath = path.join(distDir, "worklet.js")
+
+for (const bundlePath of [webBundlePath, workletBundlePath]) {
+  if (!fs.existsSync(bundlePath)) {
+    throw new Error(`missing expected bundle output: ${bundlePath}`)
+  }
+  const source = fs.readFileSync(bundlePath, "utf8")
+  if (source.includes("@tauri-apps")) {
+    throw new Error(`PURE PACKAGING VIOLATION: ${bundlePath} imports @tauri-apps`)
+  }
+  if (source.includes("SharedArrayBuffer")) {
+    throw new Error(`PURE PACKAGING VIOLATION: ${bundlePath} references SharedArrayBuffer`)
+  }
+}
+
+console.log("[midistage postbuild] Pure Packaging checks passed (zero @tauri-apps, zero SAB)")
