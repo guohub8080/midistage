@@ -28,6 +28,8 @@ permissions = [
   "allow-load-soundfont-slot-file",
   "allow-register-sample-wav",
   "allow-register-sample-pcm",
+  "allow-register-synth-json",
+  "allow-register-synth-file",
   "allow-has-soundfont",
   "allow-unregister-soundfont",
   "allow-list-soundfonts",

@@ -219,6 +219,26 @@ export class SilentClockBackend {
     return info
   }
 
+  async registerSynthJson(args: {
+    id: string
+    jsonBytes: Uint8Array
+  }): Promise<RegisteredSoundFontInfo> {
+    const existing = this.#registeredSoundFonts.get(args.id)
+    if (isNotNil(existing) && existing.kind === "synth") {
+      return { ...existing, isReusedFromCache: true }
+    }
+    const info: RegisteredSoundFontInfo = {
+      id: args.id,
+      kind: "synth",
+      sha256: `silent-synth:${args.id}:${args.jsonBytes.byteLength}`,
+      approxBytes: args.jsonBytes.byteLength,
+      presetCount: 1,
+      isReusedFromCache: false,
+    }
+    this.#registeredSoundFonts.set(args.id, info)
+    return info
+  }
+
   async hasSoundFont(id: string): Promise<boolean> {
     return this.#registeredSoundFonts.has(id)
   }

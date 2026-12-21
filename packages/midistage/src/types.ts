@@ -84,9 +84,105 @@ export interface LoadSummary {
   missingSoundFonts: string[]
 }
 
+export type SynthWaveShape = "sine" | "triangle" | "saw" | "pulse" | "noise"
+export type SynthFilterKind = "lowpass" | "bandpass" | "highpass"
+export type SynthFmAlgorithm = "stack" | "dual_pair" | "branch" | "parallel"
+
+export interface SynthAdsrConfig {
+  attackSec?: number
+  decaySec?: number
+  sustainLevel?: number
+  releaseSec?: number
+}
+
+export interface SynthFmOperatorConfig {
+  ratio?: number
+  detuneCents?: number
+  level?: number
+  velocitySens?: number
+  envelope?: SynthAdsrConfig
+}
+
+export interface SynthPatchBase {
+  version?: 1
+  name?: string
+  gain?: number
+  polyphony?: number
+  pitchBendSemitones?: number
+  stereoSpread?: number
+}
+
+export interface ChiptuneSynthPatch extends SynthPatchBase {
+  engine: "chiptune"
+  waveform?: SynthWaveShape
+  dutyCycle?: number
+  pwmDepth?: number
+  pwmRateHz?: number
+  vibratoDepthCents?: number
+  vibratoRateHz?: number
+  arpeggioSemitones?: number[]
+  arpeggioRateHz?: number
+  bitCrushSteps?: number
+  envelope?: SynthAdsrConfig
+}
+
+export interface SubtractiveSynthPatch extends SynthPatchBase {
+  engine: "subtractive"
+  osc1Wave?: SynthWaveShape
+  osc2Wave?: SynthWaveShape
+  osc2Semitones?: number
+  osc2DetuneCents?: number
+  osc2Mix?: number
+  pulseWidth?: number
+  subMix?: number
+  noiseMix?: number
+  filterKind?: SynthFilterKind
+  cutoffHz?: number
+  resonance?: number
+  filterEnvAmountHz?: number
+  keyTrack?: number
+  filterEnvelope?: SynthAdsrConfig
+  lfoRateHz?: number
+  lfoPitchCents?: number
+  lfoFilterHz?: number
+  envelope?: SynthAdsrConfig
+}
+
+export interface FmSynthPatch extends SynthPatchBase {
+  engine: "fm"
+  algorithm?: SynthFmAlgorithm
+  feedback?: number
+  modulationIndex?: number
+  operators?: [
+    SynthFmOperatorConfig,
+    SynthFmOperatorConfig,
+    SynthFmOperatorConfig,
+    SynthFmOperatorConfig,
+  ]
+}
+
+export interface PluckSynthPatch extends SynthPatchBase {
+  engine: "pluck"
+  pickPosition?: number
+  damping?: number
+  decay?: number
+  brightness?: number
+  excitationNoise?: number
+  excitationSaw?: number
+  bodyResonanceHz?: number
+  bodyResonanceMix?: number
+  releaseSec?: number
+}
+
+export type SynthPatch =
+  | ChiptuneSynthPatch
+  | SubtractiveSynthPatch
+  | FmSynthPatch
+  | PluckSynthPatch
+
 export interface RegisteredSoundFontInfo {
   id: string
-  kind: "sf2" | "sampler"
+  kind: "sf2" | "sampler" | "synth"
   sha256: string
   approxBytes: number
   presetCount: number
@@ -94,10 +190,10 @@ export interface RegisteredSoundFontInfo {
 }
 
 export interface SoundFontSource {
-  /** Custom unique ID inside midistage (e.g. `"guohub/steinway-d"` or `"book/guzheng-v1"`). */
+  /** Custom unique ID inside midistage (e.g. `"expub/piano-ydp"` or `"expub/synth/va-warm-pad"`). */
   id: string
-  /** `"sf2"` (default) for SoundFont 2 banks, or `"sample"` for multi-zone custom Sampler instruments. */
-  kind?: "sf2" | "sample"
+  /** `"sf2"` (default) for SoundFont 2/3 banks, `"sample"` for Sampler instruments, or `"synth"` for 0 KB algorithmic synths. */
+  kind?: "sf2" | "sample" | "synth"
   /** Remote CDN URL, relative book path (via `resolveAssetUrl`), or decrypted `blob:` URL. */
   url?: string | URL
   /**
@@ -139,6 +235,8 @@ export interface SoundFontSource {
   channels?: number
   /** When `kind === "sample"`, whether to replace existing zones under `id` (default `true`; `false` layers zones). */
   shouldReplace?: boolean
+  /** Inline declarative algorithmic synth patch when `kind === "synth"`. */
+  synthPatch?: SynthPatch
 }
 
 /**
@@ -146,9 +244,9 @@ export interface SoundFontSource {
  * such as `assets/soundfonts.json` or hosted on a shared CDN).
  */
 export interface SoundAssetManifestEntry {
-  /** Custom namespaced ID in midistage (e.g. `"guohub/steinway-d"` or `"guohub/guzheng-solo"`). */
+  /** Custom namespaced ID in midistage (e.g. `"expub/piano-ydp"` or `"expub/synth/pluck-pipa"`). */
   id: string
-  kind?: "sf2" | "sample"
+  kind?: "sf2" | "sample" | "synth"
   /** Relative path (resolved via manifest `baseUrl` / `resolveAssetUrl`) or absolute CDN/blob URL. */
   url?: string
   /** Alias for relative path inside a manifest directory. */
@@ -165,6 +263,7 @@ export interface SoundAssetManifestEntry {
   sampleConfig?: SampleZoneConfig
   sampleFormat?: "wav" | "audio"
   shouldReplace?: boolean
+  synthPatch?: SynthPatch
 }
 
 export interface SoundAssetManifest {
@@ -270,7 +369,7 @@ export interface SoundAssetPreloadProgress {
 
 export interface SoundAssetPreloadItemResult {
   id: string
-  kind: "sf2" | "sample"
+  kind: "sf2" | "sample" | "synth"
   isOk: boolean
   isFromCache: boolean
   byteLength: number
@@ -311,7 +410,7 @@ export interface PlayerPreloadSoundFontsOptions
 
 export interface SoundAssetOfflineEntryStatus {
   id: string
-  kind: "sf2" | "sample"
+  kind: "sf2" | "sample" | "synth"
   label?: string
   isCached: boolean
   isBundledLocal?: boolean

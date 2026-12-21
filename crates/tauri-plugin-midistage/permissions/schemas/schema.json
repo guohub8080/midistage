@@ -583,6 +583,30 @@
           "markdownDescription": "Denies the register_soundfont_resource command without any pre-configured scope."
         },
         {
+          "description": "Enables the register_synth_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-synth-file",
+          "markdownDescription": "Enables the register_synth_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_synth_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-synth-file",
+          "markdownDescription": "Denies the register_synth_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_synth_json command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-synth-json",
+          "markdownDescription": "Enables the register_synth_json command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_synth_json command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-synth-json",
+          "markdownDescription": "Denies the register_synth_json command without any pre-configured scope."
+        },
+        {
           "description": "Enables the resolve_soundfont_manifest command without any pre-configured scope.",
           "type": "string",
           "const": "allow-resolve-soundfont-manifest",
@@ -787,10 +811,10 @@
           "markdownDescription": "Denies the unregister_soundfont command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-resolve-soundfont-manifest`\n- `allow-register-soundfont-resource`\n- `allow-load-soundfont-slot-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`",
+          "description": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-resolve-soundfont-manifest`\n- `allow-register-soundfont-resource`\n- `allow-load-soundfont-slot-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-register-synth-json`\n- `allow-register-synth-file`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-resolve-soundfont-manifest`\n- `allow-register-soundfont-resource`\n- `allow-load-soundfont-slot-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`"
+          "markdownDescription": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-resolve-soundfont-manifest`\n- `allow-register-soundfont-resource`\n- `allow-load-soundfont-slot-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-register-synth-json`\n- `allow-register-synth-file`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`"
         }
       ]
     }

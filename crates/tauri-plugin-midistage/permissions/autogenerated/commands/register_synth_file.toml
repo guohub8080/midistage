@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-register-synth-file"
+description = "Enables the register_synth_file command without any pre-configured scope."
+commands.allow = ["register_synth_file"]
+
+[[permission]]
+identifier = "deny-register-synth-file"
+description = "Denies the register_synth_file command without any pre-configured scope."
+commands.deny = ["register_synth_file"]

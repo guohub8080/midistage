@@ -283,6 +283,19 @@ export class WebWasmBackend {
     return result as RegisteredSoundFontInfo
   }
 
+  async registerSynthJson(args: {
+    id: string
+    jsonBytes: Uint8Array
+  }): Promise<RegisteredSoundFontInfo> {
+    const copy = args.jsonBytes.slice()
+    const result = await this.#call({
+      command: "register-synth",
+      payload: { id: args.id, buffer: copy.buffer },
+      transfer: [copy.buffer],
+    })
+    return result as RegisteredSoundFontInfo
+  }
+
   async registerSampleZone(args: {
     id: string
     shouldReplace?: boolean

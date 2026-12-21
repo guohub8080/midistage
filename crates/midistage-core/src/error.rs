@@ -23,6 +23,9 @@ pub enum MidistageError {
     #[error("invalid audio sample data: {0}")]
     InvalidSample(String),
 
+    #[error("invalid algorithmic synth patch: {0}")]
+    InvalidSynthPatch(String),
+
     #[error("invalid loop range: start_tick ({start_tick}) must be strictly less than end_tick ({end_tick})")]
     InvalidLoopRange { start_tick: u64, end_tick: u64 },
 

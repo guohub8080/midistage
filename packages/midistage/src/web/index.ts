@@ -165,6 +165,22 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
       }
     }
 
+    if (kind === "synth") {
+      if (isNotNil(source.synthPatch)) {
+        const jsonBytes = new TextEncoder().encode(JSON.stringify(source.synthPatch))
+        return activeEngine.registerSynthJson({ id, jsonBytes })
+      }
+      if (await activeEngine.hasSoundFont(id)) {
+        const existingList = await activeEngine.listSoundFonts()
+        const existing = existingList.find((item) => item.id === id)
+        if (isNotNil(existing) && existing.kind === "synth") {
+          return { ...existing, isReusedFromCache: true }
+        }
+      }
+      const jsonBytes = await library.resolveBytes(source)
+      return activeEngine.registerSynthJson({ id, jsonBytes })
+    }
+
     if (kind === "sample") {
       if (isNotNil(source.pcm)) {
         return activeEngine.registerSampleZone({

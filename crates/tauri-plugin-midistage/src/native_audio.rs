@@ -89,6 +89,11 @@ enum AudioCommand {
         should_replace: bool,
         reply: Sender<Result<RegisteredSoundFontInfo, NativeError>>,
     },
+    RegisterSynthJson {
+        id: String,
+        json_bytes: Vec<u8>,
+        reply: Sender<Result<RegisteredSoundFontInfo, NativeError>>,
+    },
     HasSoundFont {
         id: String,
         reply: Sender<bool>,
@@ -496,6 +501,31 @@ impl NativeMidiStage {
             })
             .map_err(|_| NativeError::ChannelClosed)?;
         rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn register_synth_json(
+        &self,
+        id: String,
+        json_bytes: Vec<u8>,
+    ) -> Result<RegisteredSoundFontInfo, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::RegisterSynthJson {
+                id,
+                json_bytes,
+                reply,
+            })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn register_synth_file(
+        &self,
+        id: String,
+        file_path: &Path,
+    ) -> Result<RegisteredSoundFontInfo, NativeError> {
+        let json_bytes = fs::read(file_path)?;
+        self.register_synth_json(id, json_bytes)
     }
 
     pub fn has_soundfont(&self, id: String) -> Result<bool, NativeError> {
@@ -1039,6 +1069,17 @@ fn process_audio_block(
                             config,
                             should_replace,
                         )
+                        .map_err(NativeError::from),
+                );
+            }
+            AudioCommand::RegisterSynthJson {
+                id,
+                json_bytes,
+                reply,
+            } => {
+                let _ = reply.send(
+                    engine
+                        .register_synth_json(&id, &json_bytes)
                         .map_err(NativeError::from),
                 );
             }

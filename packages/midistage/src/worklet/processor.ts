@@ -86,6 +86,13 @@ interface MidiStageWasmExports {
     pcmPtr: number,
     pcmByteLen: number,
   ) => number
+  ms_register_synth: (
+    handle: number,
+    idPtr: number,
+    idLen: number,
+    patchPtr: number,
+    patchLen: number,
+  ) => number
   ms_has_soundfont: (handle: number, idPtr: number, idLen: number) => number
   ms_unregister_soundfont: (handle: number, idPtr: number, idLen: number) => number
   ms_list_soundfonts_json: (handle: number) => number
@@ -548,6 +555,25 @@ class MidiStageWorkletProcessor extends BaseWorkletProcessor {
               s.secondLen,
               s.thirdPtr,
               s.thirdLen,
+            ),
+        })
+        this.#assertRc(rc)
+        return JSON.parse(this.#readResultString())
+      }
+      case "register-synth": {
+        const payload = msg.payload as { id: string; buffer: ArrayBuffer }
+        const idBytes = encodeUtf8(payload.id)
+        const patchBytes = new Uint8Array(payload.buffer)
+        const rc = this.#withTwoBytes({
+          first: idBytes,
+          second: patchBytes,
+          fn: (s) =>
+            wasm.ms_register_synth(
+              this.#handle,
+              s.firstPtr,
+              s.firstLen,
+              s.secondPtr,
+              s.secondLen,
             ),
         })
         this.#assertRc(rc)

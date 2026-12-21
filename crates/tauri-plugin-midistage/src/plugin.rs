@@ -257,6 +257,13 @@ struct JsonNamedSamplePcmPayload {
     should_replace: Option<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonNamedSynthPayload {
+    id: String,
+    patch: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NativeAssetBaseDir {
@@ -854,6 +861,40 @@ fn register_sample_pcm(
 }
 
 #[tauri::command]
+fn register_synth_json(
+    state: State<'_, PluginState>,
+    request: Request<'_>,
+) -> Result<RegisteredSoundFontInfo, NativeError> {
+    let (id, json_bytes) = match request.body() {
+        InvokeBody::Raw(raw) => {
+            let meta: NamedIdMeta = decode_header_meta(&request)?;
+            (meta.id, raw.clone())
+        }
+        InvokeBody::Json(value) => {
+            let parsed: JsonNamedSynthPayload =
+                serde_json::from_value(value.clone()).map_err(|err| {
+                    NativeError::Audio(format!("invalid register_synth_json JSON: {err}"))
+                })?;
+            let bytes = serde_json::to_vec(&parsed.patch).map_err(|err| {
+                NativeError::Audio(format!("failed to serialize synth patch: {err}"))
+            })?;
+            (parsed.id, bytes)
+        }
+    };
+    state.with_stage(|stage| stage.register_synth_json(id, json_bytes))
+}
+
+#[tauri::command]
+fn register_synth_file(
+    state: State<'_, PluginState>,
+    id: String,
+    file_path: String,
+) -> Result<RegisteredSoundFontInfo, NativeError> {
+    let path = PathBuf::from(file_path);
+    state.with_stage(|stage| stage.register_synth_file(id, &path))
+}
+
+#[tauri::command]
 fn has_soundfont(state: State<'_, PluginState>, id: String) -> Result<bool, NativeError> {
     state.with_stage(|stage| stage.has_soundfont(id))
 }
@@ -983,6 +1024,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             load_soundfont_slot_file,
             register_sample_wav,
             register_sample_pcm,
+            register_synth_json,
+            register_synth_file,
             has_soundfont,
             unregister_soundfont,
             list_soundfonts,

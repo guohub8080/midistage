@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use rustysynth::{Synthesizer, SynthesizerSettings};
 
+use crate::algosynth::AlgoSynthInstrument;
 use crate::error::MidistageError;
 use crate::model::{
     LoadedSlotKey, MetronomeAccent, SlotMemoryStats, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
@@ -429,6 +430,7 @@ enum VoiceTarget {
     SampleSlot(u64),
     NamedSf2(String),
     NamedSampler(String),
+    NamedSynth(String),
 }
 
 struct InstrumentSlot {
@@ -457,6 +459,10 @@ enum NamedSynthInstance {
     Sampler {
         sha256: String,
         instrument: Box<SamplerInstrument>,
+    },
+    AlgoSynth {
+        sha256: String,
+        instrument: Box<AlgoSynthInstrument>,
     },
 }
 
@@ -530,11 +536,15 @@ impl SlottedSynthRouter {
             None => true,
             Some(NamedSynthInstance::Sf2 { sha256, .. }) => match &entry {
                 RegisteredInstrument::SoundFont { sha256: h, .. } => sha256 != h,
-                RegisteredInstrument::Sampler { .. } => true,
+                RegisteredInstrument::Sampler { .. } | RegisteredInstrument::Synth { .. } => true,
             },
             Some(NamedSynthInstance::Sampler { sha256, .. }) => match &entry {
                 RegisteredInstrument::Sampler { sha256: h, .. } => sha256 != h,
-                RegisteredInstrument::SoundFont { .. } => true,
+                RegisteredInstrument::SoundFont { .. } | RegisteredInstrument::Synth { .. } => true,
+            },
+            Some(NamedSynthInstance::AlgoSynth { sha256, .. }) => match &entry {
+                RegisteredInstrument::Synth { sha256: h, .. } => sha256 != h,
+                RegisteredInstrument::SoundFont { .. } | RegisteredInstrument::Sampler { .. } => true,
             },
         };
 
@@ -553,6 +563,13 @@ impl SlottedSynthRouter {
                         (*zones).clone(),
                     ));
                     NamedSynthInstance::Sampler { sha256, instrument }
+                }
+                RegisteredInstrument::Synth { patch, sha256, .. } => {
+                    let instrument = Box::new(AlgoSynthInstrument::new(
+                        self.sample_rate,
+                        (*patch).clone(),
+                    ));
+                    NamedSynthInstance::AlgoSynth { sha256, instrument }
                 }
             };
             self.named_instances.insert(trimmed.to_owned(), instance);
@@ -599,6 +616,10 @@ impl SlottedSynthRouter {
             Some(NamedSynthInstance::Sampler { instrument, .. }) => {
                 instrument.note_on(channel, key, velocity);
                 Some(VoiceTarget::NamedSampler(sf_id.to_owned()))
+            }
+            Some(NamedSynthInstance::AlgoSynth { instrument, .. }) => {
+                instrument.note_on(channel, key, velocity);
+                Some(VoiceTarget::NamedSynth(sf_id.to_owned()))
             }
             None => None,
         };
@@ -993,6 +1014,13 @@ impl SynthBackend for SlottedSynthRouter {
                     instrument.note_off(channel, key);
                 }
             }
+            VoiceTarget::NamedSynth(id) => {
+                if let Some(NamedSynthInstance::AlgoSynth { instrument, .. }) =
+                    self.named_instances.get_mut(&id)
+                {
+                    instrument.note_off(channel, key);
+                }
+            }
         }
     }
 
@@ -1019,6 +1047,9 @@ impl SynthBackend for SlottedSynthRouter {
                         synth.process_midi_message(ch, 0xB0, cc, val);
                     }
                     NamedSynthInstance::Sampler { instrument, .. } => {
+                        instrument.control_change(channel, controller, value);
+                    }
+                    NamedSynthInstance::AlgoSynth { instrument, .. } => {
                         instrument.control_change(channel, controller, value);
                     }
                 }
@@ -1062,6 +1093,9 @@ impl SynthBackend for SlottedSynthRouter {
                 NamedSynthInstance::Sampler { instrument, .. } => {
                     instrument.pitch_bend(channel, value_14bit);
                 }
+                NamedSynthInstance::AlgoSynth { instrument, .. } => {
+                    instrument.pitch_bend(channel, value_14bit);
+                }
             }
         }
     }
@@ -1084,6 +1118,9 @@ impl SynthBackend for SlottedSynthRouter {
             match named {
                 NamedSynthInstance::Sf2 { synth, .. } => synth.note_off_all(immediate),
                 NamedSynthInstance::Sampler { instrument, .. } => {
+                    instrument.all_notes_off(immediate);
+                }
+                NamedSynthInstance::AlgoSynth { instrument, .. } => {
                     instrument.all_notes_off(immediate);
                 }
             }
@@ -1115,8 +1152,14 @@ impl SynthBackend for SlottedSynthRouter {
             .values()
             .any(|n| matches!(n, NamedSynthInstance::Sf2 { .. }));
         for named in self.named_instances.values_mut() {
-            if let NamedSynthInstance::Sampler { instrument, .. } = named {
-                instrument.render_add(&mut left[..frames], &mut right[..frames]);
+            match named {
+                NamedSynthInstance::Sampler { instrument, .. } => {
+                    instrument.render_add(&mut left[..frames], &mut right[..frames]);
+                }
+                NamedSynthInstance::AlgoSynth { instrument, .. } => {
+                    instrument.render_add(&mut left[..frames], &mut right[..frames]);
+                }
+                NamedSynthInstance::Sf2 { .. } => {}
             }
         }
 
@@ -1170,8 +1213,14 @@ impl SynthBackend for SlottedSynthRouter {
             count += sample_slot.instrument.active_voice_count();
         }
         for named in self.named_instances.values() {
-            if let NamedSynthInstance::Sampler { instrument, .. } = named {
-                count += instrument.active_voice_count();
+            match named {
+                NamedSynthInstance::Sampler { instrument, .. } => {
+                    count += instrument.active_voice_count();
+                }
+                NamedSynthInstance::AlgoSynth { instrument, .. } => {
+                    count += instrument.active_voice_count();
+                }
+                NamedSynthInstance::Sf2 { .. } => {}
             }
         }
         for ch_targets in &self.active_targets {

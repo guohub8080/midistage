@@ -283,6 +283,42 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       }
     }
 
+    if (kind === "synth") {
+      if (isNotNil(source.synthPatch)) {
+        return invoke<RegisteredSoundFontInfo>("plugin:midistage|register_synth_json", {
+          id,
+          patch: source.synthPatch,
+        })
+      }
+      if (isNotNil(source.filePath)) {
+        try {
+          return await invoke<RegisteredSoundFontInfo>("plugin:midistage|register_synth_file", {
+            id,
+            filePath: source.filePath,
+          })
+        } catch (nativeErr: unknown) {
+          const hasFallbackList =
+            isNotNil(source.fallbackUrls) && source.fallbackUrls.length > 0
+          const hasFallback = isNotNil(source.bytes)
+            ? true
+            : isNotNil(source.url)
+              ? true
+              : hasFallbackList
+                ? true
+                : isFunction(source.load)
+          if (!hasFallback) {
+            throw nativeErr
+          }
+        }
+      }
+      const jsonBytes = await library.resolveBytes(source)
+      return invoke<RegisteredSoundFontInfo>(
+        "plugin:midistage|register_synth_json",
+        jsonBytes,
+        encodeMetaHeader({ id }),
+      )
+    }
+
     if (kind === "sample") {
       if (isNotNil(source.pcm)) {
         const rawPcm = pcmToLittleEndianBytes(source.pcm)

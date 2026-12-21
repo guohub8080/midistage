@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use rustysynth::SoundFont;
 use serde::{Deserialize, Serialize};
 
+use crate::algosynth::SynthPatch;
 use crate::error::MidistageError;
 use crate::sampler::SampleZone;
 use crate::sf3::load_soundfont_any;
@@ -108,6 +109,11 @@ pub enum RegisteredInstrument {
     },
     Sampler {
         zones: Arc<Vec<SampleZone>>,
+        sha256: String,
+        approx_bytes: usize,
+    },
+    Synth {
+        patch: Arc<SynthPatch>,
         sha256: String,
         approx_bytes: usize,
     },
@@ -277,6 +283,75 @@ impl SharedSoundFontRegistry {
         })
     }
 
+    /// Registers a named declarative algorithmic `SynthPatch` under `id`.
+    pub fn register_synth(
+        &self,
+        id: &str,
+        patch: SynthPatch,
+    ) -> Result<RegisteredSoundFontInfo, MidistageError> {
+        let trimmed_id = id.trim();
+        if trimmed_id.is_empty() {
+            return Err(MidistageError::InvalidSynthPatch(
+                "Synth id must not be empty".to_owned(),
+            ));
+        }
+        patch.validate()?;
+        let canonical = serde_json::to_vec(&patch)
+            .map_err(|err| MidistageError::InvalidSynthPatch(err.to_string()))?;
+        let approx_bytes = canonical.len();
+        let hash = sha256_hex(&canonical);
+
+        if let Ok(guard) = self.inner.read() {
+            if let Some(RegisteredInstrument::Synth {
+                sha256,
+                approx_bytes: existing_bytes,
+                ..
+            }) = guard.by_id.get(trimmed_id)
+            {
+                if sha256 == &hash {
+                    return Ok(RegisteredSoundFontInfo {
+                        id: trimmed_id.to_owned(),
+                        kind: "synth".to_owned(),
+                        sha256: hash,
+                        approx_bytes: *existing_bytes,
+                        preset_count: 1,
+                        is_reused_from_cache: true,
+                    });
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.inner.write() {
+            guard.by_id.insert(
+                trimmed_id.to_owned(),
+                RegisteredInstrument::Synth {
+                    patch: Arc::new(patch),
+                    sha256: hash.clone(),
+                    approx_bytes,
+                },
+            );
+        }
+
+        Ok(RegisteredSoundFontInfo {
+            id: trimmed_id.to_owned(),
+            kind: "synth".to_owned(),
+            sha256: hash,
+            approx_bytes,
+            preset_count: 1,
+            is_reused_from_cache: false,
+        })
+    }
+
+    /// Parses and registers a declarative algorithmic synth patch from UTF-8 JSON bytes.
+    pub fn register_synth_json(
+        &self,
+        id: &str,
+        json_bytes: &[u8],
+    ) -> Result<RegisteredSoundFontInfo, MidistageError> {
+        let patch = SynthPatch::from_json_bytes(json_bytes)?;
+        self.register_synth(id, patch)
+    }
+
     pub fn get(&self, id: &str) -> Option<RegisteredInstrument> {
         self.inner
             .read()
@@ -340,6 +415,18 @@ impl SharedSoundFontRegistry {
                     sha256: sha256.clone(),
                     approx_bytes: *approx_bytes,
                     preset_count: zones.len(),
+                    is_reused_from_cache: false,
+                },
+                RegisteredInstrument::Synth {
+                    sha256,
+                    approx_bytes,
+                    ..
+                } => RegisteredSoundFontInfo {
+                    id: id.clone(),
+                    kind: "synth".to_owned(),
+                    sha256: sha256.clone(),
+                    approx_bytes: *approx_bytes,
+                    preset_count: 1,
                     is_reused_from_cache: false,
                 },
             })

@@ -211,6 +211,7 @@ function entryToSource(args: {
     sampleConfig: entry.sampleConfig,
     sampleFormat: entry.sampleFormat,
     shouldReplace: entry.shouldReplace,
+    synthPatch: entry.synthPatch,
   }
 }
 
@@ -503,6 +504,7 @@ export class SoundFontLibrary {
             sampleConfig: entry.sampleConfig,
             sampleFormat: entry.sampleFormat,
             shouldReplace: entry.shouldReplace,
+            synthPatch: entry.synthPatch,
           }
           this.register(nativeSource)
           localIds.add(nativeSource.id)
@@ -873,6 +875,11 @@ export class SoundFontLibrary {
             loadedPerItem[index] = byteLength
             totalPerItem[index] = byteLength
             emitProgress({ currentId: source.id, status: "cached", isFromCache: true })
+          } else if (kind === "synth" && isNotNil(source.synthPatch)) {
+            byteLength = JSON.stringify(source.synthPatch).length
+            loadedPerItem[index] = byteLength
+            totalPerItem[index] = byteLength
+            emitProgress({ currentId: source.id, status: "cached", isFromCache: true })
           } else if (
             isString(source.filePath) &&
             source.filePath.trim().length > 0 &&
@@ -995,16 +1002,20 @@ export class SoundFontLibrary {
         ? true
         : isNotNil(source.pcm)
           ? true
-          : hasFilePath
+          : isNotNil(source.synthPatch)
             ? true
-            : isBundledLocal
+            : hasFilePath
+              ? true
+              : isBundledLocal
 
       let isCached = isInlineLocal
       let knownSizeBytes = isNotNil(source.bytes)
         ? source.bytes.byteLength
         : isNotNil(source.pcm)
           ? source.pcm.byteLength
-          : defaultTo(source.sizeBytes, 0)
+          : isNotNil(source.synthPatch)
+            ? JSON.stringify(source.synthPatch).length
+            : defaultTo(source.sizeBytes, 0)
 
       if (!isCached && isNotNil(this.#cache)) {
         const cacheKey = this.#computeCacheKey(source)

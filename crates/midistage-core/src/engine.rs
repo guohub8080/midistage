@@ -1,3 +1,4 @@
+use crate::algosynth::SynthPatch;
 use crate::chasing::{ChannelState, MidiStateChaser};
 use crate::error::MidistageError;
 use crate::meter::TimeSigMap;
@@ -141,6 +142,32 @@ impl MidiStageEngine {
         sf2_bytes: &[u8],
     ) -> Result<RegisteredSoundFontInfo, MidistageError> {
         self.synth.registry().register_sf2(id, sf2_bytes)
+    }
+
+    /// Registers a named declarative algorithmic `SynthPatch` in the shared registry.
+    pub fn register_synth(
+        &mut self,
+        id: &str,
+        patch: SynthPatch,
+    ) -> Result<RegisteredSoundFontInfo, MidistageError> {
+        let info = self.synth.registry().register_synth(id, patch)?;
+        if !info.is_reused_from_cache {
+            self.synth.evict_named_instance(id);
+        }
+        Ok(info)
+    }
+
+    /// Parses and registers a named declarative algorithmic synth patch from JSON bytes.
+    pub fn register_synth_json(
+        &mut self,
+        id: &str,
+        json_bytes: &[u8],
+    ) -> Result<RegisteredSoundFontInfo, MidistageError> {
+        let info = self.synth.registry().register_synth_json(id, json_bytes)?;
+        if !info.is_reused_from_cache {
+            self.synth.evict_named_instance(id);
+        }
+        Ok(info)
     }
 
     /// Registers a named `.wav` Sampler instrument in the shared registry.

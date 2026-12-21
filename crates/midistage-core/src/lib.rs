@@ -1,3 +1,4 @@
+pub mod algosynth;
 pub mod chasing;
 pub mod engine;
 pub mod error;
@@ -9,6 +10,11 @@ pub mod sampler;
 pub mod sf3;
 pub mod synth;
 pub mod tempo;
+
+pub use algosynth::{
+    AdsrConfig, AlgoSynthInstrument, FilterKind, FmAlgorithm, FmOperatorConfig, SynthEngineConfig,
+    SynthPatch, WaveShape,
+};
 
 pub use chasing::{ChannelState, MidiStateChaser};
 pub use engine::MidiStageEngine;

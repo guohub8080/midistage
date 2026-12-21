@@ -29,6 +29,8 @@ Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sam
 - `allow-load-soundfont-slot-file`
 - `allow-register-sample-wav`
 - `allow-register-sample-pcm`
+- `allow-register-synth-json`
+- `allow-register-synth-file`
 - `allow-has-soundfont`
 - `allow-unregister-soundfont`
 - `allow-list-soundfonts`
@@ -675,6 +677,58 @@ Enables the register_soundfont_resource command without any pre-configured scope
 <td>
 
 Denies the register_soundfont_resource command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-register-synth-file`
+
+</td>
+<td>
+
+Enables the register_synth_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-register-synth-file`
+
+</td>
+<td>
+
+Denies the register_synth_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-register-synth-json`
+
+</td>
+<td>
+
+Enables the register_synth_json command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-register-synth-json`
+
+</td>
+<td>
+
+Denies the register_synth_json command without any pre-configured scope.
 
 </td>
 </tr>

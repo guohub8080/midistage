@@ -629,6 +629,44 @@ pub unsafe extern "C" fn ms_register_sample_pcm(
     }
 }
 
+/// Registers a named declarative algorithmic synth patch (UTF-8 JSON) into the shared registry
+/// and writes `RegisteredSoundFontInfo` JSON to `ms_result_ptr` / `ms_result_len`.
+///
+/// # Safety
+/// `handle` must be valid, and pointer/len pairs must reference valid linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn ms_register_synth(
+    handle: *mut WasmHandle,
+    id_ptr: *const u8,
+    id_len: usize,
+    patch_ptr: *const u8,
+    patch_len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    if id_ptr.is_null() || id_len == 0 {
+        h.set_error("Synth id must not be empty");
+        return -1;
+    }
+    let Ok(id) = std::str::from_utf8(slice::from_raw_parts(id_ptr, id_len)) else {
+        h.set_error("Synth id must be valid UTF-8");
+        return -1;
+    };
+    let patch_bytes = if patch_ptr.is_null() || patch_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(patch_ptr, patch_len)
+    };
+    match h.engine.register_synth_json(id, patch_bytes) {
+        Ok(info) => h.set_result_json(&info),
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
 /// Returns `1` if `id` is currently registered in the shared registry, `0` otherwise.
 ///
 /// # Safety
@@ -1003,6 +1041,52 @@ mod tests {
             let snap_bytes = slice::from_raw_parts(ms_result_ptr(handle), ms_result_len(handle));
             let snap_str = std::str::from_utf8(snap_bytes).unwrap();
             assert!(snap_str.contains("\"n-a4\""));
+
+            ms_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn raw_c_abi_registers_and_renders_algorithmic_synth() {
+        unsafe {
+            let handle = ms_create(44_100);
+            assert!(!handle.is_null());
+
+            let id = b"expub/synth/chip-square";
+            let patch = br#"{ "version": 1, "name": "Chip Square", "engine": "chiptune", "waveform": "pulse", "dutyCycle": 0.25 }"#;
+            let id_buf = ms_alloc(id.len());
+            let patch_buf = ms_alloc(patch.len());
+            ptr::copy_nonoverlapping(id.as_ptr(), id_buf, id.len());
+            ptr::copy_nonoverlapping(patch.as_ptr(), patch_buf, patch.len());
+            let rc_reg = ms_register_synth(handle, id_buf, id.len(), patch_buf, patch.len());
+            ms_free(id_buf, id.len());
+            ms_free(patch_buf, patch.len());
+            assert_eq!(rc_reg, 0);
+
+            let res_bytes = slice::from_raw_parts(ms_result_ptr(handle), ms_result_len(handle));
+            let res_str = std::str::from_utf8(res_bytes).unwrap();
+            assert!(res_str.contains("\"kind\":\"synth\""));
+
+            let score_json = r#"{
+                "ppqn": 480,
+                "tracks": [{
+                    "id": "t0",
+                    "name": "Chip",
+                    "defaultChannel": 0,
+                    "soundFontId": "expub/synth/chip-square",
+                    "notes": [{ "startTick": 0, "durationTicks": 480, "pitch": 64, "velocity": 108 }]
+                }]
+            }"#;
+            let s_buf = ms_alloc(score_json.len());
+            ptr::copy_nonoverlapping(score_json.as_ptr(), s_buf, score_json.len());
+            assert_eq!(ms_load_score_json(handle, s_buf, score_json.len()), 0);
+            ms_free(s_buf, score_json.len());
+
+            assert_eq!(ms_play(handle), 0);
+            assert_eq!(ms_render(handle, 512), 0);
+            let left = slice::from_raw_parts(ms_left_ptr(handle), 512);
+            let peak = left.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            assert!(peak > 0.02, "expected audible synth peak, got {peak}");
 
             ms_destroy(handle);
         }

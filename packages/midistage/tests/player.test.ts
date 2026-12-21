@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { defaultTo } from "es-toolkit/compat"
+import { defaultTo, has } from "es-toolkit/compat"
 import { describe, expect, it } from "vitest"
 
 import {
@@ -1014,6 +1014,142 @@ describe("midistage runtime and capability fallback", () => {
     const recoveredInfo = await tauriPlayer.loadSoundFont(erhuSrc!)
     expect(recoveredInfo.sha256).toBe("fallback-bytes")
     expect(webFetched).toContain("/soundfonts/banks/erhu/erhu.sf3")
+    await tauriPlayer.dispose()
+  })
+
+  it("supports kind=synth (inline SynthPatch, manifest .synth.json, and Tauri native synth routing)", async () => {
+    const patchBytes = new TextEncoder().encode(
+      JSON.stringify({
+        version: 1,
+        name: "Pipa Pluck",
+        engine: "pluck",
+        pickPosition: 0.14,
+        damping: 0.24,
+        decay: 0.994,
+      }),
+    )
+    const patchSha = await computeSha256Hex(patchBytes)
+
+    const mockFetch = (async (input: string | URL) => {
+      const url = input instanceof URL ? input.toString() : input
+      if (url === "https://cdn.example/soundfonts.json") {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            entries: [
+              {
+                id: "expub/synth/pluck-pipa",
+                kind: "synth",
+                file: "synths/expub-core/pluck-pipa.synth.json",
+                sizeBytes: patchBytes.byteLength,
+                sha256: patchSha,
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === "https://cdn.example/synths/expub-core/pluck-pipa.synth.json") {
+        return new Response(patchBytes, { status: 200 })
+      }
+      return new Response("not found", { status: 404 })
+    }) as unknown as typeof fetch
+
+    // 1. Web / Silent-clock player: inline synthPatch + remote .synth.json manifest
+    const lib = createSoundFontLibrary({
+      fetcher: mockFetch,
+      cache: new MemorySoundBankCache(),
+      shouldVerifySha256: true,
+    })
+    const player = await createWebPlayer({ soundFontLibrary: lib })
+    await player.loadSoundFontManifest("https://cdn.example/soundfonts.json")
+
+    const inlineInfo = await player.loadSoundFont({
+      id: "local/chip-lead",
+      kind: "synth",
+      synthPatch: {
+        version: 1,
+        name: "NES Square",
+        engine: "chiptune",
+        waveform: "pulse",
+        dutyCycle: 0.25,
+      },
+    })
+    expect(inlineInfo.kind).toBe("synth")
+    expect(await player.hasSoundFont("local/chip-lead")).toBe(true)
+
+    const offlineInline = await player.inspectSoundFontsOffline(["local/chip-lead"])
+    expect(offlineInline.isFullyReady).toBe(true)
+    expect(offlineInline.entries[0]?.kind).toBe("synth")
+
+    const summary = await player.loadScore({
+      ppqn: 480,
+      tracks: [
+        {
+          id: "t0",
+          name: "Pipa",
+          soundFontId: "expub/synth/pluck-pipa",
+          notes: [{ startTick: 0, durationTicks: 480, pitch: 69, velocity: 100 }],
+        },
+      ],
+    })
+    expect(summary.missingSoundFonts).toEqual([])
+    expect(await player.hasSoundFont("expub/synth/pluck-pipa")).toBe(true)
+    await player.dispose()
+
+    // 2. Tauri 2 native player: inline patch -> register_synth_json, local filePath -> register_synth_file
+    const tauriCmds: string[] = []
+    // eslint-disable-next-line max-params -- Tauri 2 invoke(cmd, args) runtime mock
+    const mockTauri = (async (cmd: string, args?: unknown) => {
+      tauriCmds.push(cmd)
+      if (cmd === "plugin:midistage|init_audio") {
+        return { isReady: true, sampleRate: 48_000, attempts: [{ backend: "cpal", isOk: true }] }
+      }
+      if (cmd === "plugin:midistage|init_midi") {
+        return { isReady: false, ports: [], attempts: [] }
+      }
+      if (cmd === "plugin:midistage|register_synth_json") {
+        const id = has(args, "id") ? String((args as { id: string }).id) : "raw"
+        return {
+          id,
+          kind: "synth",
+          sha256: "tauri-synth-json",
+          approxBytes: 120,
+          presetCount: 1,
+          isReusedFromCache: false,
+        }
+      }
+      if (cmd === "plugin:midistage|register_synth_file") {
+        const payload = args as { id: string; filePath: string }
+        return {
+          id: payload.id,
+          kind: "synth",
+          sha256: "tauri-synth-file",
+          approxBytes: 120,
+          presetCount: 1,
+          isReusedFromCache: false,
+        }
+      }
+      return void 0
+    }) as unknown as TauriInvokeFn
+
+    const tauriPlayer = await createPlayer({ tauriInvoke: mockTauri })
+    const resInline = await tauriPlayer.loadSoundFont({
+      id: "native/fm-chimes",
+      kind: "synth",
+      synthPatch: { version: 1, engine: "fm", algorithm: "dual_pair" },
+    })
+    expect(resInline.kind).toBe("synth")
+    expect(resInline.sha256).toBe("tauri-synth-json")
+
+    const resFile = await tauriPlayer.loadSoundFont({
+      id: "native/pluck-pipa",
+      kind: "synth",
+      filePath: "C:\\App\\resources\\soundfonts\\synths\\expub-core\\pluck-pipa.synth.json",
+    })
+    expect(resFile.sha256).toBe("tauri-synth-file")
+    expect(tauriCmds).toContain("plugin:midistage|register_synth_json")
+    expect(tauriCmds).toContain("plugin:midistage|register_synth_file")
     await tauriPlayer.dispose()
   })
 

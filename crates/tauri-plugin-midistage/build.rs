@@ -25,6 +25,8 @@ const COMMANDS: &[&str] = &[
     "load_soundfont_slot_file",
     "register_sample_wav",
     "register_sample_pcm",
+    "register_synth_json",
+    "register_synth_file",
     "has_soundfont",
     "unregister_soundfont",
     "list_soundfonts",
