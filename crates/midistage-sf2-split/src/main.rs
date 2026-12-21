@@ -14,6 +14,7 @@ fn print_usage() {
     eprintln!("    --out, -o <dir>              Output directory for slices + manifest.json");
     eprintln!("    --namespace, -n <ns>         ID namespace prefix (e.g. expub/gm-musescore)");
     eprintln!("    --preset, -p <bank>:<prog>   Only emit selected preset(s) (repeatable)");
+    eprintln!("    --gm1                        Only emit standard GM1 (bank 0:0..127 + standard drums 128:0)");
     eprintln!("    --compress-sf3               Compress uncompressed SF2 samples into Ogg Vorbis SF3 slices");
     eprintln!("    --sf3-quality <f32>          Ogg Vorbis VBR quality in [-0.2, 1.0] (default 0.45)");
     eprintln!("    --split-octaves              Split each preset into low (0-47), mid (48-72), high (73-127) key-range slices");
@@ -77,6 +78,12 @@ fn main() -> ExitCode {
         match args[idx].as_str() {
             "--plain-filenames" => {
                 options.should_hash_filenames = false;
+            }
+            "--gm1" => {
+                for prog in 0_u8..=127_u8 {
+                    filter.insert((0_u16, prog));
+                }
+                filter.insert((128_u16, 0_u8));
             }
             "--compress-sf3" => {
                 options.compress_sf3 = true;
