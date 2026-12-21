@@ -6,10 +6,11 @@ pub mod native_midi;
 pub mod plugin;
 
 pub use error::{
-    CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiPortInfo, NativeMidiStatus,
+    CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiInputMessage, NativeMidiPortInfo,
+    NativeMidiStatus,
 };
 pub use native_audio::NativeMidiStage;
-pub use native_midi::NativeMidiRouter;
+pub use native_midi::{NativeMidiInputRouter, NativeMidiRouter};
 
 #[cfg(feature = "tauri-plugin")]
 pub use plugin::init;

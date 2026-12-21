@@ -9,6 +9,10 @@ Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sam
 - `allow-init-midi`
 - `allow-list-midi-ports`
 - `allow-select-midi-port`
+- `allow-list-midi-input-ports`
+- `allow-select-midi-input-port`
+- `allow-send-live-midi`
+- `allow-set-live-soundfont`
 - `allow-load-midi`
 - `allow-load-score`
 - `allow-load-soundfont-bytes`
@@ -209,6 +213,32 @@ Enables the init_midi command without any pre-configured scope.
 <td>
 
 Denies the init_midi command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-list-midi-input-ports`
+
+</td>
+<td>
+
+Enables the list_midi_input_ports command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-list-midi-input-ports`
+
+</td>
+<td>
+
+Denies the list_midi_input_ports command without any pre-configured scope.
 
 </td>
 </tr>
@@ -840,6 +870,32 @@ Denies the seek_tick command without any pre-configured scope.
 <tr>
 <td>
 
+`midistage:allow-select-midi-input-port`
+
+</td>
+<td>
+
+Enables the select_midi_input_port command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-select-midi-input-port`
+
+</td>
+<td>
+
+Denies the select_midi_input_port command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `midistage:allow-select-midi-port`
 
 </td>
@@ -859,6 +915,58 @@ Enables the select_midi_port command without any pre-configured scope.
 <td>
 
 Denies the select_midi_port command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-send-live-midi`
+
+</td>
+<td>
+
+Enables the send_live_midi command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-send-live-midi`
+
+</td>
+<td>
+
+Denies the send_live_midi command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-set-live-soundfont`
+
+</td>
+<td>
+
+Enables the set_live_soundfont command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-set-live-soundfont`
+
+</td>
+<td>
+
+Denies the set_live_soundfont command without any pre-configured scope.
 
 </td>
 </tr>

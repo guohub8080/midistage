@@ -176,6 +176,12 @@ pub enum SynthEngineConfig {
         lfo_pitch_cents: f32,
         #[serde(default, rename = "lfoFilterHz")]
         lfo_filter_hz: f32,
+        #[serde(default, rename = "lfoDelaySec")]
+        lfo_delay_sec: f32,
+        #[serde(default, rename = "bodyFormantHz")]
+        body_formant_hz: f32,
+        #[serde(default, rename = "bodyFormantMix")]
+        body_formant_mix: f32,
         #[serde(default)]
         envelope: AdsrConfig,
     },
@@ -206,8 +212,26 @@ pub enum SynthEngineConfig {
         body_resonance_hz: f32,
         #[serde(default = "default_body_mix", rename = "bodyResonanceMix")]
         body_resonance_mix: f32,
+        #[serde(default, rename = "unisonDetuneCents")]
+        unison_detune_cents: f32,
+        #[serde(default, rename = "hammerSoftness")]
+        hammer_softness: f32,
         #[serde(default = "default_pluck_release", rename = "releaseSec")]
         release_sec: f32,
+    },
+    DrumKit {
+        #[serde(default = "default_drum_one")]
+        punch: f32,
+        #[serde(default = "default_drum_one")]
+        tone: f32,
+        #[serde(default = "default_drum_one", rename = "decayScale")]
+        decay_scale: f32,
+        #[serde(default = "default_drum_one", rename = "snareSnap")]
+        snare_snap: f32,
+        #[serde(default = "default_drum_one", rename = "hatBrightness")]
+        hat_brightness: f32,
+        #[serde(default = "default_drum_one", rename = "metallicMix")]
+        metallic_mix: f32,
     },
 }
 
@@ -342,6 +366,9 @@ fn default_body_mix() -> f32 {
 }
 fn default_pluck_release() -> f32 {
     0.22
+}
+fn default_drum_one() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -531,23 +558,32 @@ struct AlgoVoice {
     noise_seed: u32,
     noise_hold: f32,
 
-    // SVF filter state (for Subtractive)
+    // SVF filter state (for Subtractive & DrumKit)
     svf_low: f32,
     svf_band: f32,
+    formant_low: f32,
+    formant_band: f32,
+    note_age_sec: f32,
 
     // Amp & Filter envelopes
     amp_env: EnvState,
     filter_env: EnvState,
 
-    // 4-op FM state
+    // 4-op FM & 6-osc metallic drum state
     fm_phase: [f32; 4],
     fm_env: [EnvState; 4],
     fm_op4_prev: f32,
+    metal_phase: [f32; 6],
+    drum_env1: f32,
+    drum_env2: f32,
+    drum_hp_prev_x: f32,
+    drum_hp_prev_y: f32,
 
     // Karplus-Strong pluck state (delay memory stored externally to avoid bloat on non-pluck synths)
     pluck_write_idx: usize,
     pluck_delay_samples: f32,
     pluck_lp_prev: f32,
+    pluck_lp_prev_b: f32,
     pluck_dc_x: f32,
     pluck_dc_y: f32,
     pluck_body_low: f32,
@@ -578,14 +614,23 @@ impl Default for AlgoVoice {
             noise_hold: 0.0,
             svf_low: 0.0,
             svf_band: 0.0,
+            formant_low: 0.0,
+            formant_band: 0.0,
+            note_age_sec: 0.0,
             amp_env: EnvState::default(),
             filter_env: EnvState::default(),
             fm_phase: [0.0; 4],
             fm_env: [EnvState::default(); 4],
             fm_op4_prev: 0.0,
+            metal_phase: [0.0; 6],
+            drum_env1: 0.0,
+            drum_env2: 0.0,
+            drum_hp_prev_x: 0.0,
+            drum_hp_prev_y: 0.0,
             pluck_write_idx: 0,
             pluck_delay_samples: 168.0,
             pluck_lp_prev: 0.0,
+            pluck_lp_prev_b: 0.0,
             pluck_dc_x: 0.0,
             pluck_dc_y: 0.0,
             pluck_body_low: 0.0,
@@ -604,6 +649,8 @@ pub struct AlgoSynthInstrument {
     voices: Vec<AlgoVoice>,
     /// Pre-allocated fixed-size delay buffers ONLY when `patch.engine` is `Pluck`.
     pluck_lines: Vec<Box<[f32; PLUCK_DELAY_LEN]>>,
+    /// Secondary detuned unison string delay buffers ONLY when `Pluck.unison_detune_cents > 0.01`.
+    pluck_lines_b: Vec<Box<[f32; PLUCK_DELAY_LEN]>>,
     next_age: u64,
     // Per-channel MIDI controller states
     channel_volume: [f32; MIDI_CHANNEL_COUNT],
@@ -619,12 +666,25 @@ pub struct AlgoSynthInstrument {
 impl AlgoSynthInstrument {
     pub fn new(sample_rate: u32, patch: SynthPatch) -> Self {
         let max_voices = usize::from(patch.polyphony).clamp(1, MAX_ALGO_VOICES);
-        let is_pluck = matches!(patch.engine, SynthEngineConfig::Pluck { .. });
+        let (is_pluck, has_unison) = match &patch.engine {
+            SynthEngineConfig::Pluck {
+                unison_detune_cents,
+                ..
+            } => (true, *unison_detune_cents > 0.01),
+            _ => (false, false),
+        };
         let mut pluck_lines = Vec::new();
+        let mut pluck_lines_b = Vec::new();
         if is_pluck {
             pluck_lines.reserve_exact(max_voices);
             for _ in 0..max_voices {
                 pluck_lines.push(Box::new([0.0_f32; PLUCK_DELAY_LEN]));
+            }
+            if has_unison {
+                pluck_lines_b.reserve_exact(max_voices);
+                for _ in 0..max_voices {
+                    pluck_lines_b.push(Box::new([0.0_f32; PLUCK_DELAY_LEN]));
+                }
             }
         }
         Self {
@@ -633,6 +693,7 @@ impl AlgoSynthInstrument {
             max_voices,
             voices: vec![AlgoVoice::default(); max_voices],
             pluck_lines,
+            pluck_lines_b,
             next_age: 1,
             channel_volume: [100.0 / 127.0; MIDI_CHANNEL_COUNT],
             channel_expression: [1.0; MIDI_CHANNEL_COUNT],
@@ -654,6 +715,19 @@ impl AlgoSynthInstrument {
         let k = key & 0x7F;
         let vel_norm = (f32::from(velocity & 0x7F) / 127.0).clamp(0.02, 1.0);
         let freq_hz = midi_key_to_hz(k);
+
+        // Hi-Hat choke group for DrumKit: Closed (42) or Pedal (44) immediately chokes ringing Open Hat (46).
+        if matches!(self.patch.engine, SynthEngineConfig::DrumKit { .. })
+            && matches!(k, 42 | 44)
+        {
+            for v in &mut self.voices {
+                if v.active && v.key == 46 {
+                    v.drum_env1 *= 0.08;
+                    v.drum_env2 *= 0.08;
+                    v.active = false;
+                }
+            }
+        }
 
         let slot = self.allocate_voice_index(ch, k);
         let age = self.next_age;
@@ -703,6 +777,7 @@ impl AlgoSynthInstrument {
                 brightness,
                 excitation_noise,
                 excitation_saw,
+                hammer_softness,
                 ..
             } => {
                 let raw_delay = (self.sample_rate / freq_hz.max(24.0))
@@ -714,45 +789,91 @@ impl AlgoSynthInstrument {
                 voice.pluck_releasing = false;
                 voice.pluck_energy_samples = 0;
 
-                if let Some(buf) = self.pluck_lines.get_mut(slot) {
+                let hammer = hammer_softness.clamp(0.0, 1.0);
+                let excite = |buf: &mut [f32; PLUCK_DELAY_LEN], mut rng: u32| {
                     buf.fill(0.0);
                     let pick_idx = ((period_int as f32) * pick_position.clamp(0.04, 0.5))
                         .round()
                         .max(1.0) as usize;
-                    // Velocity-scaled brightness lowpass on the initial pluck burst
-                    let lp_alpha = (0.18 + brightness.clamp(0.0, 1.0) * 0.78 * (0.45 + 0.55 * vel_norm))
-                        .clamp(0.08, 0.98);
+                    let lp_alpha = (0.14
+                        + brightness.clamp(0.0, 1.0)
+                            * (1.0 - hammer * 0.55)
+                            * 0.80
+                            * (0.45 + 0.55 * vel_norm))
+                        .clamp(0.06, 0.98);
                     let mut lp = 0.0_f32;
-                    let mut rng = seed;
                     let mut mean = 0.0_f32;
                     let n_mix = excitation_noise.clamp(0.0, 1.0);
                     let s_mix = excitation_saw.clamp(0.0, 1.0);
                     let norm_mix = (n_mix + s_mix).max(0.001);
 
-                    for i in 0..period_int {
+                    for (i, slot_sample) in buf.iter_mut().enumerate().take(period_int) {
                         rng = xorshift32(rng);
                         let white = ((rng >> 9) as f32 / ((1_u32 << 23) as f32)) * 2.0 - 1.0;
                         let saw = (i as f32 / period_int as f32) * 2.0 - 1.0;
-                        let raw = (white * n_mix + saw * s_mix) / norm_mix;
+                        // Optional felt-hammer half-sine strike shaping for physical piano feel
+                        let hammer_shape = if hammer > 0.01 {
+                            let phase = i as f32 / period_int as f32;
+                            let strike = (phase * std::f32::consts::PI).sin();
+                            raw_blend(1.0, strike * 1.35, hammer)
+                        } else {
+                            1.0
+                        };
+                        let raw = ((white * n_mix + saw * s_mix) / norm_mix) * hammer_shape;
                         lp += lp_alpha * (raw - lp);
-                        buf[i] = lp;
+                        *slot_sample = lp;
                         mean += lp;
                     }
-                    // Remove DC offset from excitation burst
                     mean /= period_int.max(1) as f32;
                     for item in buf.iter_mut().take(period_int) {
                         *item -= mean;
                     }
-                    // Comb filter for pick position (simulates plucking distance from bridge)
-                    for i in (pick_idx..period_int).rev() {
-                        buf[i] = (buf[i] - buf[i - pick_idx] * 0.65) * 0.85;
+                    // Extra felt-hammer smoothing pass when hammerSoftness > 0.25
+                    if hammer > 0.25 {
+                        let passes = if hammer > 0.65 { 3 } else { 2 };
+                        for _ in 0..passes {
+                            let mut prev = buf[0];
+                            for item in buf.iter_mut().take(period_int) {
+                                let cur = *item;
+                                *item = 0.5 * (cur + prev);
+                                prev = cur;
+                            }
+                        }
                     }
+                    // Comb filter for pick/hammer strike position along the string
+                    let comb_depth = 0.65 * (1.0 - hammer * 0.45);
+                    for i in (pick_idx..period_int).rev() {
+                        buf[i] = (buf[i] - buf[i - pick_idx] * comb_depth) * 0.88;
+                    }
+                };
+
+                if let Some(buf_a) = self.pluck_lines.get_mut(slot) {
+                    excite(buf_a, seed);
                 }
+                if let Some(buf_b) = self.pluck_lines_b.get_mut(slot) {
+                    excite(buf_b, seed.wrapping_mul(2_654_435_761) | 1);
+                }
+            }
+            SynthEngineConfig::DrumKit { .. } => {
+                voice.drum_env1 = 1.0;
+                voice.drum_env2 = 1.0;
+                voice.note_age_sec = 0.0;
+                voice.phase1 = 0.0;
+                voice.phase2 = 0.0;
+                voice.metal_phase = [0.0; 6];
+                voice.svf_low = 0.0;
+                voice.svf_band = 0.0;
+                voice.drum_hp_prev_x = 0.0;
+                voice.drum_hp_prev_y = 0.0;
             }
         }
     }
 
     pub fn note_off(&mut self, channel: u8, key: u8) {
+        // DrumKit one-shots decay naturally on short MIDI triggers (like real percussion).
+        if matches!(self.patch.engine, SynthEngineConfig::DrumKit { .. }) {
+            return;
+        }
         let ch = channel & 0x0F;
         let k = key & 0x7F;
         let is_sustained = self.channel_sustain[usize::from(ch)];
@@ -952,6 +1073,9 @@ impl AlgoSynthInstrument {
                     lfo_rate_hz,
                     lfo_pitch_cents,
                     lfo_filter_hz,
+                    lfo_delay_sec,
+                    body_formant_hz,
+                    body_formant_mix,
                     envelope,
                 } => {
                     let osc2_ratio =
@@ -965,6 +1089,15 @@ impl AlgoSynthInstrument {
                         (voice.base_freq_hz - 261.6256) * key_track.clamp(0.0, 1.5) * 1.5;
                     let eff_lfo_pitch = lfo_pitch_cents + mod_wheel * 35.0;
                     let eff_lfo_rate = if lfo_rate_hz.abs() > 0.01 { *lfo_rate_hz } else { 5.2 };
+                    let formant_mix = body_formant_mix.clamp(0.0, 0.85);
+                    let formant_f = if formant_mix > 0.001 && *body_formant_hz > 60.0 {
+                        (2.0 * (std::f32::consts::PI * body_formant_hz.clamp(80.0, 4000.0) * inv_sr)
+                            .sin())
+                        .clamp(0.004, 0.72)
+                    } else {
+                        0.0
+                    };
+                    let lfo_delay = lfo_delay_sec.max(0.0);
 
                     for f in 0..frames {
                         let a_env = voice.amp_env.step(*envelope, inv_sr);
@@ -973,9 +1106,15 @@ impl AlgoSynthInstrument {
                             break;
                         }
                         let f_env = voice.filter_env.step(*filter_envelope, inv_sr);
+                        voice.note_age_sec += inv_sr;
 
                         voice.lfo_phase = wrap_phase(voice.lfo_phase + eff_lfo_rate * inv_sr);
-                        let lfo = (voice.lfo_phase * TAU).sin();
+                        let lfo_ramp = if lfo_delay > 0.005 {
+                            ((voice.note_age_sec - lfo_delay * 0.4) / lfo_delay).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let lfo = (voice.lfo_phase * TAU).sin() * lfo_ramp;
                         let pitch_mod = if eff_lfo_pitch.abs() > 0.01 {
                             2.0_f32.powf((lfo * eff_lfo_pitch) / 1200.0)
                         } else {
@@ -1036,7 +1175,17 @@ impl AlgoSynthInstrument {
                             };
                         }
 
-                        let out = filtered.clamp(-2.0, 2.0) * a_env;
+                        // Optional acoustic wooden body formant resonator (gives violin/cello warmth)
+                        let shaped = if formant_f > 0.0 {
+                            let f_hp = filtered - voice.formant_low - 0.55 * voice.formant_band;
+                            voice.formant_band += formant_f * f_hp;
+                            voice.formant_low += formant_f * voice.formant_band;
+                            filtered * (1.0 - formant_mix * 0.35) + voice.formant_band * formant_mix
+                        } else {
+                            filtered
+                        };
+
+                        let out = shaped.clamp(-2.0, 2.0) * a_env;
                         left[f] += out * gain_l;
                         right[f] += out * gain_r;
                     }
@@ -1147,13 +1296,15 @@ impl AlgoSynthInstrument {
                     decay,
                     body_resonance_hz,
                     body_resonance_mix,
+                    unison_detune_cents,
                     release_sec,
                     ..
                 } => {
-                    let Some(delay_buf) = self.pluck_lines.get_mut(idx) else {
+                    let Some(delay_buf_a) = self.pluck_lines.get_mut(idx) else {
                         voice.active = false;
                         continue;
                     };
+                    let mut delay_buf_b = self.pluck_lines_b.get_mut(idx);
                     // Higher notes decay slightly faster like real acoustic strings
                     let key_decay_comp = ((f32::from(voice.key) - 48.0).max(0.0) / 72.0) * 0.008;
                     let base_decay = (decay.clamp(0.92, 0.9994) - key_decay_comp).clamp(0.90, 0.9994);
@@ -1164,43 +1315,52 @@ impl AlgoSynthInstrument {
                         .clamp(0.005, 0.7);
                     let body_mix = body_resonance_mix.clamp(0.0, 0.8);
 
-                    // Target fractional delay (responds to pitch bend!)
-                    let target_delay = (self.sample_rate
-                        / (voice.base_freq_hz * bend_ratio).max(24.0))
-                    .clamp(4.0, (PLUCK_DELAY_LEN - 4) as f32);
-                    // Compensate ~0.5 sample group delay of 1-pole loop lowpass
-                    let delay_len = (target_delay - 0.5 * eff_damp).clamp(3.0, (PLUCK_DELAY_LEN - 4) as f32);
+                    let detune = unison_detune_cents.clamp(0.0, 30.0);
+                    let freq_a = if delay_buf_b.is_some() {
+                        voice.base_freq_hz * bend_ratio * 2.0_f32.powf((-detune * 0.45) / 1200.0)
+                    } else {
+                        voice.base_freq_hz * bend_ratio
+                    };
+                    let freq_b = voice.base_freq_hz * bend_ratio * 2.0_f32.powf((detune * 0.55) / 1200.0);
+                    let delay_a = ((self.sample_rate / freq_a.max(24.0)) - 0.5 * eff_damp)
+                        .clamp(3.0, (PLUCK_DELAY_LEN - 4) as f32);
+                    let delay_b = ((self.sample_rate / freq_b.max(24.0)) - 0.5 * eff_damp)
+                        .clamp(3.0, (PLUCK_DELAY_LEN - 4) as f32);
 
                     let mut peak_block = 0.0_f32;
                     for f in 0..frames {
                         let w = voice.pluck_write_idx;
-                        let read_pos = (w as f32 + PLUCK_DELAY_LEN as f32 - delay_len) % PLUCK_DELAY_LEN as f32;
-                        let idx0 = read_pos as usize;
-                        let idx1 = (idx0 + 1) % PLUCK_DELAY_LEN;
-                        let frac = read_pos - idx0 as f32;
-                        let delayed = delay_buf[idx0] + (delay_buf[idx1] - delay_buf[idx0]) * frac;
+                        let delayed_a = read_delay_linear(delay_buf_a, w, delay_a);
+                        let lp_a = delayed_a * (1.0 - eff_damp) + voice.pluck_lp_prev * eff_damp;
+                        voice.pluck_lp_prev = lp_a;
+                        delay_buf_a[w] = lp_a * base_decay;
 
-                        // 1-pole string damping filter + loop decay
-                        let lp = delayed * (1.0 - eff_damp) + voice.pluck_lp_prev * eff_damp;
-                        voice.pluck_lp_prev = lp;
-
-                        let feedback_sample = lp * base_decay;
-                        delay_buf[w] = feedback_sample;
+                        let (sig_l, sig_r) = if let Some(ref mut buf_b) = delay_buf_b {
+                            let delayed_b = read_delay_linear(buf_b, w, delay_b);
+                            let lp_b =
+                                delayed_b * (1.0 - eff_damp) + voice.pluck_lp_prev_b * eff_damp;
+                            voice.pluck_lp_prev_b = lp_b;
+                            buf_b[w] = lp_b * base_decay;
+                            // Rich dual-string stereo piano/guitar beating
+                            (delayed_a * 0.65 + delayed_b * 0.35, delayed_a * 0.35 + delayed_b * 0.65)
+                        } else {
+                            (delayed_a, delayed_a)
+                        };
                         voice.pluck_write_idx = (w + 1) % PLUCK_DELAY_LEN;
 
-                        // Gentle DC blocker on output
-                        let dc_out = delayed - voice.pluck_dc_x + 0.995 * voice.pluck_dc_y;
-                        voice.pluck_dc_x = delayed;
-                        voice.pluck_dc_y = dc_out;
+                        let mono_for_body = 0.5 * (sig_l + sig_r);
+                        let dc_mono = mono_for_body - voice.pluck_dc_x + 0.995 * voice.pluck_dc_y;
+                        voice.pluck_dc_x = mono_for_body;
+                        voice.pluck_dc_y = dc_mono;
+                        let stereo_diff = 0.5 * (sig_l - sig_r);
 
-                        // Optional wooden soundboard resonance (SVF bandpass)
-                        let sample = if body_mix > 0.001 {
-                            let hp = dc_out - voice.pluck_body_low - 0.55 * voice.pluck_body_band;
+                        let body_mono = if body_mix > 0.001 {
+                            let hp = dc_mono - voice.pluck_body_low - 0.55 * voice.pluck_body_band;
                             voice.pluck_body_band += body_f * hp;
                             voice.pluck_body_low += body_f * voice.pluck_body_band;
-                            dc_out * (1.0 - body_mix * 0.35) + voice.pluck_body_band * body_mix
+                            dc_mono * (1.0 - body_mix * 0.35) + voice.pluck_body_band * body_mix
                         } else {
-                            dc_out
+                            dc_mono
                         };
 
                         if voice.pluck_releasing {
@@ -1211,16 +1371,50 @@ impl AlgoSynthInstrument {
                             }
                         }
 
-                        let out = sample * voice.pluck_release_gain * 1.45;
-                        peak_block = peak_block.max(out.abs());
-                        left[f] += out * gain_l;
-                        right[f] += out * gain_r;
+                        let out_l = (body_mono + stereo_diff) * voice.pluck_release_gain * 1.45;
+                        let out_r = (body_mono - stereo_diff) * voice.pluck_release_gain * 1.45;
+                        peak_block = peak_block.max(out_l.abs().max(out_r.abs()));
+                        left[f] += out_l * gain_l;
+                        right[f] += out_r * gain_r;
                     }
 
                     voice.pluck_energy_samples = voice.pluck_energy_samples.saturating_add(frames as u32);
                     if voice.pluck_energy_samples > (self.sample_rate * 0.15) as u32 && peak_block < 0.0003 {
                         voice.active = false;
                     }
+                }
+                SynthEngineConfig::DrumKit {
+                    punch,
+                    tone,
+                    decay_scale,
+                    snare_snap,
+                    hat_brightness,
+                    metallic_mix,
+                } => {
+                    let punch_k = punch.clamp(0.4, 2.2);
+                    let tone_k = tone.clamp(0.5, 2.0);
+                    let dec_k = decay_scale.clamp(0.3, 2.5);
+                    let snap_k = snare_snap.clamp(0.0, 1.8);
+                    let hat_b = hat_brightness.clamp(0.3, 1.8);
+                    let metal_k = metallic_mix.clamp(0.0, 1.8);
+
+                    render_drum_voice(
+                        voice,
+                        left,
+                        right,
+                        frames,
+                        inv_sr,
+                        gain_l,
+                        gain_r,
+                        DrumVoiceParams {
+                            punch: punch_k,
+                            tone: tone_k,
+                            decay_scale: dec_k,
+                            snare_snap: snap_k,
+                            hat_brightness: hat_b,
+                            metallic_mix: metal_k,
+                        },
+                    );
                 }
             }
         }
@@ -1325,6 +1519,236 @@ fn xorshift32(mut state: u32) -> u32 {
     state ^= state >> 17;
     state ^= state << 5;
     state
+}
+
+#[inline]
+fn raw_blend(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+#[inline]
+fn read_delay_linear(buf: &[f32; PLUCK_DELAY_LEN], write_idx: usize, delay_len: f32) -> f32 {
+    let read_pos = (write_idx as f32 + PLUCK_DELAY_LEN as f32 - delay_len) % PLUCK_DELAY_LEN as f32;
+    let idx0 = read_pos as usize;
+    let idx1 = (idx0 + 1) % PLUCK_DELAY_LEN;
+    let frac = read_pos - idx0 as f32;
+    buf[idx0] + (buf[idx1] - buf[idx0]) * frac
+}
+
+#[derive(Clone, Copy)]
+struct DrumVoiceParams {
+    punch: f32,
+    tone: f32,
+    decay_scale: f32,
+    snare_snap: f32,
+    hat_brightness: f32,
+    metallic_mix: f32,
+}
+
+/// Classic TR-808 6-oscillator inharmonic square cluster ratios (Hz).
+const HAT_CLUSTER_HZ: [f32; 6] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0];
+
+#[allow(clippy::too_many_arguments)]
+fn render_drum_voice(
+    voice: &mut AlgoVoice,
+    left: &mut [f32],
+    right: &mut [f32],
+    frames: usize,
+    inv_sr: f32,
+    gain_l: f32,
+    gain_r: f32,
+    p: DrumVoiceParams,
+) {
+    let key = voice.key;
+    for f in 0..frames {
+        voice.note_age_sec += inv_sr;
+        voice.noise_seed = xorshift32(voice.noise_seed);
+        let white = ((voice.noise_seed >> 9) as f32 / ((1_u32 << 23) as f32)) * 2.0 - 1.0;
+
+        let sample = match key {
+            // Bass Drum / Kick (35, 36)
+            35 | 36 => {
+                let decay_sec = (if key == 35 { 0.34 } else { 0.28 }) * p.decay_scale;
+                voice.drum_env1 *= (-inv_sr / decay_sec.max(0.04)).exp();
+                voice.drum_env2 *= (-inv_sr / 0.018).exp();
+                let base_hz = (if key == 35 { 44.0 } else { 50.0 }) * p.tone;
+                let sweep_hz = base_hz + 145.0 * p.punch * voice.drum_env2 * voice.drum_env2;
+                voice.phase1 = wrap_phase(voice.phase1 + sweep_hz * inv_sr);
+                let body = (voice.phase1 * TAU).sin() * voice.drum_env1;
+                let click = white * voice.drum_env2 * voice.drum_env2 * 0.28 * p.punch;
+                if voice.drum_env1 < 0.0005 {
+                    voice.active = false;
+                    break;
+                }
+                ((body + click) * (1.2 + 0.35 * p.punch)).tanh() * 1.25
+            }
+            // Side Stick / Rimshot (37)
+            37 => {
+                voice.drum_env1 *= (-inv_sr / (0.025 * p.decay_scale)).exp();
+                voice.phase1 = wrap_phase(voice.phase1 + 880.0 * p.tone * inv_sr);
+                voice.phase2 = wrap_phase(voice.phase2 + 1680.0 * p.tone * inv_sr);
+                if voice.drum_env1 < 0.0005 {
+                    voice.active = false;
+                    break;
+                }
+                ((voice.phase1 * TAU).sin() * 0.6 + (voice.phase2 * TAU).sin() * 0.3 + white * 0.35)
+                    * voice.drum_env1
+                    * 1.3
+            }
+            // Acoustic / Electric Snare (38, 40)
+            38 | 40 => {
+                let body_dec = 0.095 * p.decay_scale;
+                let wire_dec = (if key == 40 { 0.21 } else { 0.16 }) * p.decay_scale;
+                voice.drum_env1 *= (-inv_sr / body_dec.max(0.02)).exp();
+                voice.drum_env2 *= (-inv_sr / wire_dec.max(0.03)).exp();
+                let freq = (if key == 40 { 205.0 } else { 180.0 }) * p.tone
+                    + 95.0 * voice.drum_env1 * voice.drum_env1;
+                voice.phase1 = wrap_phase(voice.phase1 + freq * inv_sr);
+                let body = (voice.phase1 * TAU).sin() * voice.drum_env1 * 0.75;
+                // Bandpass snappy snare wires around 2.4 kHz
+                let bp_f = (2.0 * (std::f32::consts::PI * (2400.0 * p.tone).min(9000.0) * inv_sr).sin())
+                    .clamp(0.02, 0.78);
+                let hp = white - voice.svf_low - 0.75 * voice.svf_band;
+                voice.svf_band += bp_f * hp;
+                voice.svf_low += bp_f * voice.svf_band;
+                let wires = (voice.svf_band * 0.8 + hp * 0.25) * voice.drum_env2 * p.snare_snap;
+                if voice.drum_env1 < 0.0005 && voice.drum_env2 < 0.0005 {
+                    voice.active = false;
+                    break;
+                }
+                (body + wires * 0.95).clamp(-1.8, 1.8) * 1.15
+            }
+            // Hand Clap (39): classic 3 staggered micro-bursts + bandpass tail
+            39 => {
+                voice.drum_env1 *= (-inv_sr / (0.14 * p.decay_scale)).exp();
+                let t_ms = voice.note_age_sec * 1000.0;
+                let burst = if t_ms < 10.0 {
+                    (-t_ms / 4.0).exp()
+                } else if t_ms < 21.0 {
+                    (-(t_ms - 10.0) / 4.5).exp()
+                } else if t_ms < 32.0 {
+                    (-(t_ms - 21.0) / 5.0).exp()
+                } else {
+                    voice.drum_env1 * 0.72
+                };
+                let bp_f = (2.0 * (std::f32::consts::PI * (1250.0 * p.tone).min(6000.0) * inv_sr).sin())
+                    .clamp(0.02, 0.72);
+                let hp = white - voice.svf_low - 0.45 * voice.svf_band;
+                voice.svf_band += bp_f * hp;
+                voice.svf_low += bp_f * voice.svf_band;
+                if t_ms > 35.0 && voice.drum_env1 < 0.0005 {
+                    voice.active = false;
+                    break;
+                }
+                voice.svf_band * burst * 1.45
+            }
+            // Hi-Hats (42 Closed, 44 Pedal, 46 Open) & Cymbals (49, 51, 52, 53, 55, 57, 59)
+            42 | 44 | 46 | 49 | 51 | 52 | 53 | 55 | 57 | 59 => {
+                let dec_sec = match key {
+                    42 => 0.038,
+                    44 => 0.065,
+                    46 => 0.34,
+                    51 | 53 | 59 => 0.55,
+                    _ => 0.85,
+                } * p.decay_scale;
+                voice.drum_env1 *= (-inv_sr / dec_sec.max(0.015)).exp();
+                let mut metal = 0.0_f32;
+                let pitch_mul = p.hat_brightness * (if key == 53 { 1.35 } else { 1.0 });
+                for (i, &hz) in HAT_CLUSTER_HZ.iter().enumerate() {
+                    voice.metal_phase[i] =
+                        wrap_phase(voice.metal_phase[i] + hz * pitch_mul * inv_sr);
+                    metal += if voice.metal_phase[i] < 0.5 { 1.0 } else { -1.0 };
+                }
+                let mixed = (metal / 6.0) * p.metallic_mix + white * 0.48;
+                // High-pass filter for crisp metallic shimmer
+                let hp_alpha = (0.72 + 0.16 * (p.hat_brightness - 1.0)).clamp(0.55, 0.92);
+                let hp = hp_alpha * (voice.drum_hp_prev_y + mixed - voice.drum_hp_prev_x);
+                voice.drum_hp_prev_x = mixed;
+                voice.drum_hp_prev_y = hp;
+                if voice.drum_env1 < 0.0005 {
+                    voice.active = false;
+                    break;
+                }
+                let bell = if matches!(key, 51 | 53 | 59) {
+                    voice.phase1 = wrap_phase(voice.phase1 + 2650.0 * p.tone * inv_sr);
+                    (voice.phase1 * TAU).sin() * voice.drum_env1 * 0.25
+                } else {
+                    0.0
+                };
+                (hp * voice.drum_env1 + bell) * 0.92
+            }
+            // Toms (41, 43, 45, 47, 48, 50)
+            41 | 43 | 45 | 47 | 48 | 50 => {
+                let base_hz = match key {
+                    41 => 74.0,
+                    43 => 88.0,
+                    45 => 106.0,
+                    47 => 128.0,
+                    48 => 152.0,
+                    _ => 184.0,
+                } * p.tone;
+                voice.drum_env1 *= (-inv_sr / (0.24 * p.decay_scale)).exp();
+                voice.drum_env2 *= (-inv_sr / 0.032).exp();
+                let freq = base_hz + base_hz * 0.75 * voice.drum_env2;
+                voice.phase1 = wrap_phase(voice.phase1 + freq * inv_sr);
+                if voice.drum_env1 < 0.0005 {
+                    voice.active = false;
+                    break;
+                }
+                ((voice.phase1 * TAU).sin() * 0.88 + white * voice.drum_env2 * 0.18)
+                    * voice.drum_env1
+                    * 1.25
+            }
+            // Classic 808 Cowbell (56)
+            56 => {
+                voice.drum_env1 *= (-inv_sr / (0.19 * p.decay_scale)).exp();
+                voice.phase1 = wrap_phase(voice.phase1 + 540.0 * p.tone * inv_sr);
+                voice.phase2 = wrap_phase(voice.phase2 + 800.0 * p.tone * inv_sr);
+                let sq = (if voice.phase1 < 0.5 { 0.5 } else { -0.5 })
+                    + (if voice.phase2 < 0.5 { 0.5 } else { -0.5 });
+                let bp_f = (2.0 * (std::f32::consts::PI * 720.0 * p.tone * inv_sr).sin())
+                    .clamp(0.02, 0.7);
+                let hp = sq - voice.svf_low - 0.35 * voice.svf_band;
+                voice.svf_band += bp_f * hp;
+                voice.svf_low += bp_f * voice.svf_band;
+                if voice.drum_env1 < 0.0005 {
+                    voice.active = false;
+                    break;
+                }
+                voice.svf_band * voice.drum_env1 * 1.15
+            }
+            // Tambourine / Cabasa / Maracas (54, 69, 70)
+            54 | 69 | 70 => {
+                voice.drum_env1 *= (-inv_sr / (0.09 * p.decay_scale)).exp();
+                let hp = 0.82 * (voice.drum_hp_prev_y + white - voice.drum_hp_prev_x);
+                voice.drum_hp_prev_x = white;
+                voice.drum_hp_prev_y = hp;
+                if voice.drum_env1 < 0.0005 {
+                    voice.active = false;
+                    break;
+                }
+                hp * voice.drum_env1 * 0.85
+            }
+            // Bongos, Congas, Claves, Woodblocks & other GM percussion
+            _ => {
+                let perc_hz = (140.0 + f32::from(key.saturating_sub(35)) * 18.0).clamp(110.0, 1400.0)
+                    * p.tone;
+                voice.drum_env1 *= (-inv_sr / (0.11 * p.decay_scale)).exp();
+                voice.drum_env2 *= (-inv_sr / 0.015).exp();
+                voice.phase1 = wrap_phase(voice.phase1 + (perc_hz + 80.0 * voice.drum_env2) * inv_sr);
+                if voice.drum_env1 < 0.0005 {
+                    voice.active = false;
+                    break;
+                }
+                ((voice.phase1 * TAU).sin() * 0.8 + white * voice.drum_env2 * 0.25)
+                    * voice.drum_env1
+                    * 1.1
+            }
+        };
+
+        left[f] += sample * gain_l;
+        right[f] += sample * gain_r;
+    }
 }
 
 #[cfg(test)]
@@ -1490,5 +1914,59 @@ mod tests {
         let (rms, finite) = measure_rms_and_finite(&left, &right);
         assert!(finite);
         assert!(rms > 0.01, "expected audible engine render, got {rms}");
+    }
+
+    #[test]
+    fn drum_kit_renders_full_gm_kit_and_chokes_open_hihat() {
+        let json = br#"{ "version": 1, "name": "808 Kit", "engine": "drum_kit", "punch": 1.2, "decayScale": 1.0 }"#;
+        let patch = SynthPatch::from_json_bytes(json).expect("valid drum kit");
+        let mut kit = AlgoSynthInstrument::new(44_100, patch);
+
+        for key in [36_u8, 37, 38, 39, 42, 45, 46, 49, 51, 56] {
+            kit.all_notes_off(true);
+            kit.note_on(9, key, 112);
+            let mut left = vec![0.0_f32; 2048];
+            let mut right = vec![0.0_f32; 2048];
+            kit.render_add(&mut left, &mut right);
+            let (rms, finite) = measure_rms_and_finite(&left, &right);
+            assert!(finite, "non-finite drum key {key}");
+            assert!(rms > 0.008, "expected audible GM drum key {key}, got rms={rms}");
+        }
+
+        // Verify hi-hat choke: Open Hat (46) is silenced immediately by Closed Hat (42).
+        kit.all_notes_off(true);
+        kit.note_on(9, 46, 110);
+        assert_eq!(kit.active_voice_count(), 1);
+        kit.note_on(9, 42, 110);
+        assert_eq!(kit.active_voice_count(), 1, "closed hat must choke open hat");
+    }
+
+    #[test]
+    fn unison_physical_piano_and_bowed_violin_render_cleanly() {
+        let piano_json = br#"{
+            "version": 1, "name": "Physical Piano", "engine": "pluck",
+            "pickPosition": 0.16, "damping": 0.18, "decay": 0.9965,
+            "unisonDetuneCents": 6.5, "hammerSoftness": 0.72,
+            "bodyResonanceHz": 260, "bodyResonanceMix": 0.28
+        }"#;
+        let violin_json = br#"{
+            "version": 1, "name": "Bowed Violin", "engine": "subtractive",
+            "osc1Wave": "saw", "osc2Wave": "saw", "osc2DetuneCents": 4.0, "osc2Mix": 0.35,
+            "noiseMix": 0.04, "cutoffHz": 2100, "resonance": 0.22,
+            "lfoRateHz": 5.5, "lfoPitchCents": 18.0, "lfoDelaySec": 0.25,
+            "bodyFormantHz": 520, "bodyFormantMix": 0.42
+        }"#;
+
+        for json in [&piano_json[..], &violin_json[..]] {
+            let patch = SynthPatch::from_json_bytes(json).expect("valid patch");
+            let mut synth = AlgoSynthInstrument::new(44_100, patch);
+            synth.note_on(0, 64, 108);
+            let mut l = vec![0.0_f32; 8192];
+            let mut r = vec![0.0_f32; 8192];
+            synth.render_add(&mut l, &mut r);
+            let (rms, finite) = measure_rms_and_finite(&l, &r);
+            assert!(finite);
+            assert!(rms > 0.01, "expected audible Big Four synth, got rms={rms}");
+        }
     }
 }

@@ -145,6 +145,9 @@ export interface SubtractiveSynthPatch extends SynthPatchBase {
   lfoRateHz?: number
   lfoPitchCents?: number
   lfoFilterHz?: number
+  lfoDelaySec?: number
+  bodyFormantHz?: number
+  bodyFormantMix?: number
   envelope?: SynthAdsrConfig
 }
 
@@ -171,7 +174,19 @@ export interface PluckSynthPatch extends SynthPatchBase {
   excitationSaw?: number
   bodyResonanceHz?: number
   bodyResonanceMix?: number
+  unisonDetuneCents?: number
+  hammerSoftness?: number
   releaseSec?: number
+}
+
+export interface DrumKitSynthPatch extends SynthPatchBase {
+  engine: "drum_kit"
+  punch?: number
+  tone?: number
+  decayScale?: number
+  snareSnap?: number
+  hatBrightness?: number
+  metallicMix?: number
 }
 
 export type SynthPatch =
@@ -179,6 +194,7 @@ export type SynthPatch =
   | SubtractiveSynthPatch
   | FmSynthPatch
   | PluckSynthPatch
+  | DrumKitSynthPatch
 
 export interface RegisteredSoundFontInfo {
   id: string
@@ -474,6 +490,44 @@ export interface MidiOutputPortInfo {
   name: string
 }
 
+export interface MidiInputPortInfo {
+  id: string
+  index: number
+  name: string
+}
+
+export interface MidiInputMessage {
+  status: number
+  data1: number
+  data2: number
+  timestampMs: number
+}
+
+export type MidiInputListener = (message: MidiInputMessage) => void
+
+export interface SelectMidiInputOptions {
+  /** Input port ID from `listMidiInputPorts()`, or omit to disconnect. */
+  portId?: string
+  /**
+   * Whether incoming hardware MIDI notes are routed directly to audio synthesis (default `true`).
+   * In Tauri 2, routing happens directly inside Rust (`midir` -> `cpal`) with zero JS round-trip.
+   */
+  shouldRouteToAudio?: boolean
+}
+
+export interface LiveMidiMessage {
+  status: number
+  data1: number
+  data2: number
+}
+
+export interface LiveSoundFontBindingOptions {
+  /** Target MIDI channel `0..15`, or omit to set the default instrument for all live MIDI channels. */
+  channel?: number
+  /** Registered SoundFont, Sampler, or Algorithmic Synth ID, or omit to clear binding. */
+  soundFontId?: string
+}
+
 export interface RawMidiPacket {
   sampleOffset: number
   status: number
@@ -624,6 +678,11 @@ export interface PlayerClient {
   setMetronome: (options: MetronomeOptions) => Promise<void>
   listMidiPorts: () => Promise<MidiOutputPortInfo[]>
   selectMidiPort: (portId?: string) => Promise<void>
+  listMidiInputPorts: () => Promise<MidiInputPortInfo[]>
+  selectMidiInputPort: (options?: SelectMidiInputOptions) => Promise<void>
+  subscribeMidiInput: (listener: MidiInputListener) => () => void
+  sendLiveMidi: (message: LiveMidiMessage) => Promise<void>
+  setLiveSoundFont: (options: LiveSoundFontBindingOptions) => Promise<void>
   getPlayhead: () => Promise<PlayheadSnapshot>
   subscribePlayhead: (listener: PlayheadListener) => () => void
   dispose: () => Promise<void>

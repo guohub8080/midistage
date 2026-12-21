@@ -57,6 +57,10 @@ pub struct MidiStageEngine {
     active_notes: Vec<ActiveNote>,
     active_measure_id: Option<String>,
 
+    // Live hardware/virtual MIDI performance routing (works even when transport is stopped)
+    live_sound_font_ids: [Option<String>; MIDI_CHANNEL_COUNT],
+    default_live_sound_font_id: Option<String>,
+
     // Anti-click fade-out envelope (applied right after Stop / Seek)
     fade_out_remaining: u32,
     fade_out_total: u32,
@@ -96,6 +100,8 @@ impl MidiStageEngine {
             channel_states: [ChannelState::default(); MIDI_CHANNEL_COUNT],
             active_notes: Vec::with_capacity(64),
             active_measure_id: None,
+            live_sound_font_ids: std::array::from_fn(|_| None),
+            default_live_sound_font_id: None,
             fade_out_remaining: 0,
             fade_out_total: fade_samples,
             emit_external_midi: false,
@@ -317,6 +323,70 @@ impl MidiStageEngine {
 
     pub fn drain_external_midi(&mut self) -> Vec<RawMidiPacket> {
         std::mem::take(&mut self.midi_outbox)
+    }
+
+    /// Binds a live MIDI input channel (or default fallback when `channel` is `None`) to a named
+    /// SoundFont, Sampler, or Algorithmic Synth ID for real-time keyboard playing.
+    pub fn set_live_soundfont(&mut self, channel: Option<u8>, sound_font_id: Option<&str>) {
+        let normalized = sound_font_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        match channel {
+            Some(ch) => {
+                self.live_sound_font_ids[usize::from(ch & 0x0F)] = normalized;
+            }
+            None => {
+                self.default_live_sound_font_id = normalized;
+            }
+        }
+    }
+
+    /// Injects a real-time 3-byte MIDI channel voice message (e.g. from hardware `midir` MIDI IN
+    /// or an on-screen keyboard) directly into the synthesizer without requiring transport playback.
+    pub fn send_live_midi(&mut self, status: u8, data1: u8, data2: u8) {
+        let cmd = status & 0xF0;
+        let ch = status & 0x0F;
+        let ch_idx = usize::from(ch);
+        let d1 = data1 & 0x7F;
+        let d2 = data2 & 0x7F;
+
+        match cmd {
+            0x80 => {
+                self.synth.note_off(ch, d1);
+            }
+            0x90 => {
+                if d2 == 0 {
+                    self.synth.note_off(ch, d1);
+                } else {
+                    let bank = self.channel_states[ch_idx].effective_bank(ch);
+                    let program = self.channel_states[ch_idx].program;
+                    let sf_id = self.live_sound_font_ids[ch_idx]
+                        .as_deref()
+                        .or(self.default_live_sound_font_id.as_deref());
+                    self.synth.note_on_named(sf_id, ch, bank, program, d1, d2);
+                }
+            }
+            0xB0 => {
+                match d1 {
+                    0 => self.channel_states[ch_idx].bank_msb = d2,
+                    32 => self.channel_states[ch_idx].bank_lsb = d2,
+                    _ => {}
+                }
+                self.synth.control_change(ch, d1, d2);
+            }
+            0xC0 => {
+                self.channel_states[ch_idx].program = d1;
+                let bank = self.channel_states[ch_idx].effective_bank(ch);
+                self.synth.program_change(ch, bank, d1);
+            }
+            0xE0 => {
+                let value_14bit = u16::from(d1) | (u16::from(d2) << 7);
+                self.channel_states[ch_idx].pitch_bend = value_14bit;
+                self.synth.pitch_bend(ch, value_14bit);
+            }
+            _ => {}
+        }
     }
 
     pub fn play(&mut self) {

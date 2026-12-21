@@ -61,3 +61,12 @@ pub struct NativeMidiStatus {
     pub ports: Vec<NativeMidiPortInfo>,
     pub attempts: Vec<CapabilityAttempt>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMidiInputMessage {
+    pub status: u8,
+    pub data1: u8,
+    pub data2: u8,
+    pub timestamp_micros: u64,
+}

@@ -12,9 +12,11 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::{InvokeBody, Request};
 use tauri::path::BaseDirectory;
 use tauri::plugin::{Builder, TauriPlugin};
-use tauri::{AppHandle, Manager, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
-use crate::error::{NativeAudioStatus, NativeError, NativeMidiPortInfo, NativeMidiStatus};
+use crate::error::{
+    NativeAudioStatus, NativeError, NativeMidiInputMessage, NativeMidiPortInfo, NativeMidiStatus,
+};
 use crate::native_audio::NativeMidiStage;
 
 const META_HEADER: &str = "x-midistage-meta";
@@ -992,6 +994,57 @@ fn set_metronome(
 }
 
 #[tauri::command]
+fn list_midi_input_ports(
+    state: State<'_, PluginState>,
+) -> Result<Vec<NativeMidiPortInfo>, NativeError> {
+    state.with_stage(|stage| stage.list_midi_input_ports())
+}
+
+#[tauri::command]
+fn select_midi_input_port<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, PluginState>,
+    port_index: Option<usize>,
+    should_route_to_audio: Option<bool>,
+) -> Result<Option<String>, NativeError> {
+    let route_audio = should_route_to_audio.unwrap_or(true);
+    let ui_tx = if port_index.is_some() {
+        let (tx, rx) = crossbeam_channel::bounded::<NativeMidiInputMessage>(256);
+        let app_clone = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("midistage-midi-in-ui".to_owned())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let _ = app_clone.emit("midistage://midi-input", msg);
+                }
+            });
+        Some(tx)
+    } else {
+        None
+    };
+    state.with_stage(|stage| stage.select_midi_input_port(port_index, route_audio, ui_tx))
+}
+
+#[tauri::command]
+fn send_live_midi(
+    state: State<'_, PluginState>,
+    status: u8,
+    data1: u8,
+    data2: u8,
+) -> Result<(), NativeError> {
+    state.with_stage(|stage| stage.send_live_midi(status, data1, data2))
+}
+
+#[tauri::command]
+fn set_live_soundfont(
+    state: State<'_, PluginState>,
+    channel: Option<u8>,
+    sound_font_id: Option<String>,
+) -> Result<(), NativeError> {
+    state.with_stage(|stage| stage.set_live_soundfont(channel, sound_font_id))
+}
+
+#[tauri::command]
 fn get_playhead(state: State<'_, PluginState>) -> Result<PlayheadSnapshot, NativeError> {
     state.with_stage(|stage| Ok(stage.playhead_snapshot()))
 }
@@ -1004,6 +1057,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             init_midi,
             list_midi_ports,
             select_midi_port,
+            list_midi_input_ports,
+            select_midi_input_port,
+            send_live_midi,
+            set_live_soundfont,
             load_midi,
             load_score,
             load_soundfont_bytes,

@@ -731,6 +731,57 @@ pub unsafe extern "C" fn ms_list_soundfonts_json(handle: *mut WasmHandle) -> i32
     h.set_result_json(&list)
 }
 
+/// Injects a live MIDI channel voice message (e.g. Web MIDI input or virtual keyboard) directly into the engine.
+///
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_send_live_midi(
+    handle: *mut WasmHandle,
+    status: u32,
+    data1: u32,
+    data2: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine
+        .send_live_midi((status & 0xFF) as u8, (data1 & 0x7F) as u8, (data2 & 0x7F) as u8);
+    0
+}
+
+/// Binds a live MIDI input channel (`0..=15`, or `< 0` for all-channel default) to a registered SoundFont/Sampler/Synth ID.
+/// Pass `id_len == 0` to clear the binding.
+///
+/// # Safety
+/// `handle` must be valid, and non-empty `(id_ptr, id_len)` must reference valid UTF-8 linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_live_soundfont(
+    handle: *mut WasmHandle,
+    channel: i32,
+    id_ptr: *const u8,
+    id_len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let ch = if channel < 0 {
+        None
+    } else {
+        Some((channel & 0x0F) as u8)
+    };
+    if id_ptr.is_null() || id_len == 0 {
+        h.engine.set_live_soundfont(ch, None);
+        return 0;
+    }
+    let Ok(id) = std::str::from_utf8(slice::from_raw_parts(id_ptr, id_len)) else {
+        h.set_error("SoundFont id must be valid UTF-8");
+        return -1;
+    };
+    h.engine.set_live_soundfont(ch, Some(id));
+    0
+}
+
 /// # Safety
 /// `handle` must be valid.
 #[no_mangle]
@@ -1087,6 +1138,19 @@ mod tests {
             let left = slice::from_raw_parts(ms_left_ptr(handle), 512);
             let peak = left.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
             assert!(peak > 0.02, "expected audible synth peak, got {peak}");
+
+            // Also verify live MIDI NoteOn sounds even while transport is paused/stopped!
+            assert_eq!(ms_stop(handle), 0);
+            let id_live = ms_alloc(id.len());
+            ptr::copy_nonoverlapping(id.as_ptr(), id_live, id.len());
+            assert_eq!(ms_set_live_soundfont(handle, 0, id_live, id.len()), 0);
+            ms_free(id_live, id.len());
+            assert_eq!(ms_send_live_midi(handle, 0x90, 60, 110), 0);
+            assert_eq!(ms_render(handle, 512), 0);
+            let live_left = slice::from_raw_parts(ms_left_ptr(handle), 512);
+            let live_peak = live_left.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            assert!(live_peak > 0.02, "expected audible live MIDI peak, got {live_peak}");
+            assert_eq!(ms_send_live_midi(handle, 0x80, 60, 0), 0);
 
             ms_destroy(handle);
         }

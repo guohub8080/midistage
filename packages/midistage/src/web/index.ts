@@ -8,8 +8,12 @@ import type {
   AudioBackendKind,
   CapabilityAttempt,
   CapabilityReport,
+  LiveMidiMessage,
+  LiveSoundFontBindingOptions,
   LoadSummary,
   MidiBackendKind,
+  MidiInputListener,
+  MidiInputPortInfo,
   MidiOutputPortInfo,
   PlaybackScore,
   PlayerClient,
@@ -17,6 +21,7 @@ import type {
   PlayheadSnapshot,
   RegisteredSoundFontInfo,
   SampleZoneLoadOptions,
+  SelectMidiInputOptions,
   SoundBankProvider,
   SoundFontSlotTarget,
   SoundFontSource,
@@ -254,6 +259,8 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     return afterNamed
   }
 
+  const midiInputListeners = new Set<MidiInputListener>()
+
   return {
     getCapabilities: () => ({
       audio: {
@@ -337,8 +344,50 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
         }
       }
     },
+    listMidiInputPorts: async (): Promise<MidiInputPortInfo[]> => {
+      if (isNotNil(midiManager)) {
+        return midiManager.listInputPorts()
+      }
+      return []
+    },
+    selectMidiInputPort: async (inputOpts?: SelectMidiInputOptions): Promise<void> => {
+      if (isNil(midiManager)) {
+        return
+      }
+      const shouldRouteToAudio = defaultTo(inputOpts?.shouldRouteToAudio, true)
+      midiManager.selectInputPort({
+        portId: inputOpts?.portId,
+        onMessage: (message) => {
+          if (shouldRouteToAudio) {
+            void activeEngine.sendLiveMidi({
+              status: message.status,
+              data1: message.data1,
+              data2: message.data2,
+            })
+          }
+          for (const listener of midiInputListeners) {
+            listener(message)
+          }
+        },
+      })
+    },
+    subscribeMidiInput: (listener: MidiInputListener) => {
+      midiInputListeners.add(listener)
+      return () => {
+        midiInputListeners.delete(listener)
+      }
+    },
+    sendLiveMidi: (message: LiveMidiMessage) => activeEngine.sendLiveMidi(message),
+    setLiveSoundFont: (bindingOpts: LiveSoundFontBindingOptions) =>
+      activeEngine.setLiveSoundFont(bindingOpts),
     getPlayhead: (): Promise<PlayheadSnapshot> => activeEngine.getPlayhead(),
     subscribePlayhead: (listener: PlayheadListener) => activeEngine.subscribePlayhead(listener),
-    dispose: () => activeEngine.dispose(),
+    dispose: async () => {
+      midiInputListeners.clear()
+      if (isNotNil(midiManager)) {
+        midiManager.disconnectInput()
+      }
+      await activeEngine.dispose()
+    },
   }
 }

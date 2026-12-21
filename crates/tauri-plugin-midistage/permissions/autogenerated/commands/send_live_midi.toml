@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-send-live-midi"
+description = "Enables the send_live_midi command without any pre-configured scope."
+commands.allow = ["send_live_midi"]
+
+[[permission]]
+identifier = "deny-send-live-midi"
+description = "Denies the send_live_midi command without any pre-configured scope."
+commands.deny = ["send_live_midi"]

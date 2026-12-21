@@ -5,6 +5,8 @@ import { createDeferred, toErrorMessage } from "../runtime.js"
 import type { Deferred } from "../runtime.js"
 import type {
   BarBeatTarget,
+  LiveMidiMessage,
+  LiveSoundFontBindingOptions,
   LoadSummary,
   LoopRangeOptions,
   MetronomeOptions,
@@ -456,6 +458,25 @@ export class WebWasmBackend {
     await this.#call({
       command: "set-emit-external-midi",
       payload: { isEnabled },
+    })
+  }
+
+  async sendLiveMidi(message: LiveMidiMessage): Promise<void> {
+    if (this.#audioContext.state === "suspended") {
+      await this.#audioContext.resume()
+    }
+    await this.#call({
+      command: "send-live-midi",
+      payload: message,
+    })
+  }
+
+  async setLiveSoundFont(options: LiveSoundFontBindingOptions): Promise<void> {
+    const channel = isNotNil(options.channel) ? options.channel : -1
+    const id = isNotNil(options.soundFontId) ? options.soundFontId.trim() : ""
+    await this.#call({
+      command: "set-live-soundfont",
+      payload: { channel, id },
     })
   }
 

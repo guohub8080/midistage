@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-set-live-soundfont"
+description = "Enables the set_live_soundfont command without any pre-configured scope."
+commands.allow = ["set_live_soundfont"]
+
+[[permission]]
+identifier = "deny-set-live-soundfont"
+description = "Denies the set_live_soundfont command without any pre-configured scope."
+commands.deny = ["set_live_soundfont"]

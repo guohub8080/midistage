@@ -12,8 +12,11 @@ use midistage_core::{
     RegisteredSoundFontInfo, SampleZoneConfig, SlotMemoryStats,
 };
 
-use crate::error::{CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiPortInfo, NativeMidiStatus};
-use crate::native_midi::NativeMidiRouter;
+use crate::error::{
+    CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiInputMessage, NativeMidiPortInfo,
+    NativeMidiStatus,
+};
+use crate::native_midi::{NativeMidiInputRouter, NativeMidiRouter};
 
 enum AudioCommand {
     LoadMidi {
@@ -138,6 +141,15 @@ enum AudioCommand {
         volume: f32,
     },
     SetEmitExternalMidi(bool),
+    LiveMidi {
+        status: u8,
+        data1: u8,
+        data2: u8,
+    },
+    SetLiveSoundFont {
+        channel: Option<u8>,
+        sound_font_id: Option<String>,
+    },
 }
 
 enum HostControl {
@@ -161,6 +173,7 @@ pub struct NativeMidiStage {
     audio_status: Arc<Mutex<NativeAudioStatus>>,
     device_switch_gen: Arc<AtomicU64>,
     midi_router: Mutex<Option<NativeMidiRouter>>,
+    midi_in_router: NativeMidiInputRouter,
 }
 
 impl NativeMidiStage {
@@ -210,6 +223,7 @@ impl NativeMidiStage {
             audio_status: Arc::new(Mutex::new(status)),
             device_switch_gen,
             midi_router: Mutex::new(midi_router),
+            midi_in_router: NativeMidiInputRouter::new(),
         })
     }
 
@@ -289,6 +303,55 @@ impl NativeMidiStage {
             .audio_cmd_tx
             .send(AudioCommand::SetEmitExternalMidi(selected.is_some()));
         Ok(selected)
+    }
+
+    pub fn list_midi_input_ports(&self) -> Result<Vec<NativeMidiPortInfo>, NativeError> {
+        self.midi_in_router.list_input_ports()
+    }
+
+    pub fn select_midi_input_port(
+        &self,
+        port_index: Option<usize>,
+        should_route_to_audio: bool,
+        ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+    ) -> Result<Option<String>, NativeError> {
+        let tx = self.audio_cmd_tx.clone();
+        self.midi_in_router.select_input_port(
+            port_index,
+            should_route_to_audio,
+            move |status, data1, data2| {
+                // Direct hardware MIDI -> cpal audio thread with zero JS round-trip!
+                let _ = tx.try_send(AudioCommand::LiveMidi {
+                    status,
+                    data1,
+                    data2,
+                });
+            },
+            ui_event_tx,
+        )
+    }
+
+    pub fn send_live_midi(&self, status: u8, data1: u8, data2: u8) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .try_send(AudioCommand::LiveMidi {
+                status,
+                data1,
+                data2,
+            })
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn set_live_soundfont(
+        &self,
+        channel: Option<u8>,
+        sound_font_id: Option<String>,
+    ) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::SetLiveSoundFont {
+                channel,
+                sound_font_id,
+            })
+            .map_err(|_| NativeError::ChannelClosed)
     }
 
     pub fn load_midi(&self, bytes: Vec<u8>) -> Result<LoadSummary, NativeError> {
@@ -1120,6 +1183,19 @@ fn process_audio_block(
             }
             AudioCommand::SetEmitExternalMidi(enabled) => {
                 engine.set_emit_external_midi(enabled);
+            }
+            AudioCommand::LiveMidi {
+                status,
+                data1,
+                data2,
+            } => {
+                engine.send_live_midi(status, data1, data2);
+            }
+            AudioCommand::SetLiveSoundFont {
+                channel,
+                sound_font_id,
+            } => {
+                engine.set_live_soundfont(channel, sound_font_id.as_deref());
             }
         }
     }

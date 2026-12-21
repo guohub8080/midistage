@@ -3,6 +3,8 @@ import { isNil, isNotNil } from "es-toolkit/predicate"
 
 import type {
   BarBeatTarget,
+  LiveMidiMessage,
+  LiveSoundFontBindingOptions,
   LoadSummary,
   LoopRangeOptions,
   MetronomeOptions,
@@ -249,6 +251,14 @@ export class SilentClockBackend {
 
   async listSoundFonts(): Promise<RegisteredSoundFontInfo[]> {
     return Array.from(this.#registeredSoundFonts.values())
+  }
+
+  async sendLiveMidi(_message: LiveMidiMessage): Promise<void> {
+    // Silent clock does not synthesize audio.
+  }
+
+  async setLiveSoundFont(_options: LiveSoundFontBindingOptions): Promise<void> {
+    // Silent clock does not synthesize audio.
   }
 
   async play(): Promise<void> {

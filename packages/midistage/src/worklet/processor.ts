@@ -96,6 +96,8 @@ interface MidiStageWasmExports {
   ms_has_soundfont: (handle: number, idPtr: number, idLen: number) => number
   ms_unregister_soundfont: (handle: number, idPtr: number, idLen: number) => number
   ms_list_soundfonts_json: (handle: number) => number
+  ms_send_live_midi: (handle: number, status: number, data1: number, data2: number) => number
+  ms_set_live_soundfont: (handle: number, channel: number, idPtr: number, idLen: number) => number
   ms_play: (handle: number) => number
   ms_pause: (handle: number) => number
   ms_stop: (handle: number) => number
@@ -599,6 +601,23 @@ class MidiStageWorkletProcessor extends BaseWorkletProcessor {
       case "list-soundfonts": {
         this.#assertRc(wasm.ms_list_soundfonts_json(this.#handle))
         return JSON.parse(this.#readResultString())
+      }
+      case "send-live-midi": {
+        const payload = msg.payload as { status: number; data1: number; data2: number }
+        this.#assertRc(
+          wasm.ms_send_live_midi(this.#handle, payload.status, payload.data1, payload.data2),
+        )
+        return void 0
+      }
+      case "set-live-soundfont": {
+        const payload = msg.payload as { channel: number; id: string }
+        const idBytes = payload.id.length > 0 ? encodeUtf8(payload.id) : new Uint8Array(0)
+        const rc = this.#withBytes({
+          bytes: idBytes,
+          fn: (s) => wasm.ms_set_live_soundfont(this.#handle, payload.channel, s.ptr, s.len),
+        })
+        this.#assertRc(rc)
+        return void 0
       }
       case "play":
         this.#assertRc(wasm.ms_play(this.#handle))

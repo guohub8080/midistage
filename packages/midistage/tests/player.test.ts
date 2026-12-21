@@ -1153,6 +1153,92 @@ describe("midistage runtime and capability fallback", () => {
     await tauriPlayer.dispose()
   })
 
+  it("supports Tauri Rust MIDI IN direct-to-audio routing, live MIDI performance, and DrumKit synth", async () => {
+    const tauriCalls: Array<{ cmd: string; args: unknown }> = []
+    const eventBridge: {
+      cb?: (event: {
+        payload?: { status: number; data1: number; data2: number; timestampMicros: number }
+      }) => void
+    } = {}
+
+    // eslint-disable-next-line max-params -- Tauri 2 invoke(cmd, args) runtime mock
+    const mockTauriInvoke = (async (cmd: string, args?: unknown) => {
+      tauriCalls.push({ cmd, args })
+      if (cmd === "plugin:midistage|init_audio") {
+        return { isReady: true, sampleRate: 48_000, attempts: [{ backend: "cpal", isOk: true }] }
+      }
+      if (cmd === "plugin:midistage|init_midi") {
+        return { isReady: true, ports: [], attempts: [{ backend: "midir", isOk: true }] }
+      }
+      if (cmd === "plugin:midistage|list_midi_input_ports") {
+        return [{ id: "native-midi-in-0", index: 0, name: "Yamaha P-125 USB" }]
+      }
+      if (cmd === "plugin:midistage|select_midi_input_port") {
+        return "Yamaha P-125 USB"
+      }
+      if (cmd === "plugin:midistage|register_synth_json") {
+        return {
+          id: "expub/synth/drum-kit-808",
+          kind: "synth",
+          sha256: "drum-sha",
+          approxBytes: 120,
+          presetCount: 1,
+          isReusedFromCache: false,
+        }
+      }
+      if (cmd === "plugin:event|listen") {
+        return 77
+      }
+      return void 0
+    }) as unknown as TauriInvokeFn
+
+    Reflect.set(globalThis, "__TAURI_INTERNALS__", {
+      invoke: mockTauriInvoke,
+      transformCallback: (
+        cb: (event: {
+          payload?: { status: number; data1: number; data2: number; timestampMicros: number }
+        }) => void,
+      ) => {
+        eventBridge.cb = cb
+        return 99
+      },
+    })
+
+    try {
+      const player = await createPlayer()
+      await player.loadSoundFont({
+        id: "expub/synth/drum-kit-808",
+        kind: "synth",
+        synthPatch: { version: 1, engine: "drum_kit", punch: 1.2 },
+      })
+      await player.setLiveSoundFont({ channel: 9, soundFontId: "expub/synth/drum-kit-808" })
+      await player.sendLiveMidi({ status: 0x99, data1: 36, data2: 112 })
+
+      const inPorts = await player.listMidiInputPorts()
+      expect(inPorts).toEqual([{ id: "native-midi-in-0", index: 0, name: "Yamaha P-125 USB" }])
+
+      const received: Array<{ status: number; data1: number; data2: number }> = []
+      const unsub = player.subscribeMidiInput((msg) => {
+        received.push({ status: msg.status, data1: msg.data1, data2: msg.data2 })
+      })
+      await player.selectMidiInputPort({ portId: "native-midi-in-0", shouldRouteToAudio: true })
+
+      // Simulate native Rust midir input mirroring event to WebView UI
+      eventBridge.cb?.({
+        payload: { status: 0x90, data1: 60, data2: 96, timestampMicros: 12_500 },
+      })
+      expect(received).toEqual([{ status: 0x90, data1: 60, data2: 96 }])
+      unsub()
+
+      expect(tauriCalls.some((c) => c.cmd === "plugin:midistage|select_midi_input_port")).toBe(true)
+      expect(tauriCalls.some((c) => c.cmd === "plugin:midistage|set_live_soundfont")).toBe(true)
+      expect(tauriCalls.some((c) => c.cmd === "plugin:midistage|send_live_midi")).toBe(true)
+      await player.dispose()
+    } finally {
+      Reflect.deleteProperty(globalThis, "__TAURI_INTERNALS__")
+    }
+  })
+
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {
     const testDir = path.dirname(fileURLToPath(import.meta.url))
     const webDir = path.resolve(testDir, "..", "src", "web")

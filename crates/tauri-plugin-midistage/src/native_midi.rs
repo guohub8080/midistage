@@ -2,10 +2,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
-use midir::{MidiOutput, MidiOutputConnection};
+use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use midistage_core::RawMidiPacket;
 
-use crate::error::{CapabilityAttempt, NativeError, NativeMidiPortInfo, NativeMidiStatus};
+use crate::error::{
+    CapabilityAttempt, NativeError, NativeMidiInputMessage, NativeMidiPortInfo, NativeMidiStatus,
+};
 
 enum MidiWorkerCommand {
     SendBatch(Vec<RawMidiPacket>),
@@ -244,6 +246,146 @@ fn connect_port_by_index(index: usize) -> Result<(MidiOutputConnection, String),
         .connect(port, "midistage-out")
         .map_err(|err| NativeError::Midi(err.to_string()))?;
     Ok((conn, name))
+}
+
+/// Real-time hardware MIDI Input router powered by `midir::MidiInput`.
+///
+/// Incoming hardware notes are pushed directly into the Rust `cpal` audio thread via a lock-free
+/// callback (zero WebView/JS round-trip for ultra-low latency), while optionally mirroring lightweight
+/// `NativeMidiInputMessage` structs to a non-blocking UI channel.
+#[derive(Default)]
+pub struct NativeMidiInputRouter {
+    connection: Mutex<Option<MidiInputConnection<()>>>,
+    active_port_name: Mutex<Option<String>>,
+}
+
+impl NativeMidiInputRouter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn list_input_ports(&self) -> Result<Vec<NativeMidiPortInfo>, NativeError> {
+        let midi_in =
+            MidiInput::new("midistage-in-probe").map_err(|err| NativeError::Midi(err.to_string()))?;
+        let ports = midi_in.ports();
+        let mut list = Vec::with_capacity(ports.len());
+        for (index, port) in ports.iter().enumerate() {
+            let name = midi_in
+                .port_name(port)
+                .unwrap_or_else(|_| format!("MIDI Input {index}"));
+            list.push(NativeMidiPortInfo {
+                id: format!("native-midi-in-{index}"),
+                index,
+                name,
+            });
+        }
+        Ok(list)
+    }
+
+    pub fn active_port_name(&self) -> Option<String> {
+        self.active_port_name
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub fn select_input_port<F>(
+        &self,
+        port_index: Option<usize>,
+        should_route_to_audio: bool,
+        on_audio_midi: F,
+        ui_event_tx: Option<Sender<NativeMidiInputMessage>>,
+    ) -> Result<Option<String>, NativeError>
+    where
+        F: Fn(u8, u8, u8) + Send + 'static,
+    {
+        // Drop any previous MIDI input connection first.
+        if let Ok(mut guard) = self.connection.lock() {
+            *guard = None;
+        }
+        if let Ok(mut name_guard) = self.active_port_name.lock() {
+            *name_guard = None;
+        }
+
+        let Some(index) = port_index else {
+            return Ok(None);
+        };
+
+        let mut midi_in =
+            MidiInput::new("midistage-in").map_err(|err| NativeError::Midi(err.to_string()))?;
+        midi_in.ignore(Ignore::Sysex | Ignore::Time | Ignore::ActiveSense);
+
+        let ports = midi_in.ports();
+        let port = ports.get(index).ok_or_else(|| {
+            NativeError::Midi(format!("MIDI input port index {index} out of range"))
+        })?;
+        let port_name = midi_in
+            .port_name(port)
+            .unwrap_or_else(|_| format!("MIDI Input {index}"));
+
+        let conn = midi_in
+            .connect(
+                port,
+                "midistage-in",
+                move |timestamp_micros, message, _| {
+                    if let Some((status, data1, data2)) = parse_channel_voice_bytes(message) {
+                        if should_route_to_audio {
+                            on_audio_midi(status, data1, data2);
+                        }
+                        if let Some(ref tx) = ui_event_tx {
+                            let _ = tx.try_send(NativeMidiInputMessage {
+                                status,
+                                data1,
+                                data2,
+                                timestamp_micros,
+                            });
+                        }
+                    }
+                },
+                (),
+            )
+            .map_err(|err| NativeError::Midi(err.to_string()))?;
+
+        if let Ok(mut guard) = self.connection.lock() {
+            *guard = Some(conn);
+        }
+        if let Ok(mut name_guard) = self.active_port_name.lock() {
+            *name_guard = Some(port_name.clone());
+        }
+        Ok(Some(port_name))
+    }
+}
+
+/// Parses a raw 2- or 3-byte MIDI channel voice message into `(status, data1, data2)`.
+/// Ignores system realtime / sysex / malformed messages.
+pub(crate) fn parse_channel_voice_bytes(bytes: &[u8]) -> Option<(u8, u8, u8)> {
+    let status = *bytes.first()?;
+    if !(0x80..0xF0).contains(&status) {
+        return None;
+    }
+    let cmd = status & 0xF0;
+    let d1 = (*bytes.get(1)?) & 0x7F;
+    let d2 = if cmd == 0xC0 || cmd == 0xD0 {
+        0
+    } else {
+        (*bytes.get(2)?) & 0x7F
+    };
+    Some((status, d1, d2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_channel_voice_messages_and_ignores_realtime() {
+        assert_eq!(parse_channel_voice_bytes(&[0x90, 60, 100]), Some((0x90, 60, 100)));
+        assert_eq!(parse_channel_voice_bytes(&[0x80, 60, 0]), Some((0x80, 60, 0)));
+        assert_eq!(parse_channel_voice_bytes(&[0xC2, 42]), Some((0xC2, 42, 0)));
+        assert_eq!(parse_channel_voice_bytes(&[0xF8]), None);
+        assert_eq!(parse_channel_voice_bytes(&[0x90, 60]), None);
+        assert_eq!(parse_channel_voice_bytes(&[]), None);
+    }
 }
 
 #[cfg(target_os = "android")]
