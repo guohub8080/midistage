@@ -12,6 +12,8 @@ import type {
   PlayheadListener,
   PlayheadSnapshot,
   SampleZoneLoadOptions,
+  SlotBudgetOptions,
+  SlotMemoryStats,
   SoundFontSlotTarget,
   TrackMuteOptions,
   TrackSoloOptions,
@@ -247,6 +249,18 @@ export class WebWasmBackend {
       command: "unload-sample-slot",
       payload: slot,
     })
+  }
+
+  async setSlotBudget(budget: SlotBudgetOptions): Promise<void> {
+    await this.#call({
+      command: "set-slot-budget",
+      payload: budget,
+    })
+  }
+
+  async getSlotStats(): Promise<SlotMemoryStats> {
+    const result = await this.#call({ command: "get-slot-stats" })
+    return result as SlotMemoryStats
   }
 
   async play(): Promise<void> {

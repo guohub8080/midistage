@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::f32::consts::TAU;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -5,11 +6,15 @@ use std::sync::Arc;
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
 use crate::error::MidistageError;
-use crate::model::{MetronomeAccent, DRUM_CHANNEL, MIDI_CHANNEL_COUNT};
+use crate::model::{
+    LoadedSlotKey, MetronomeAccent, SlotMemoryStats, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
+};
 use crate::sampler::{SampleZone, SamplerInstrument};
 
 const FALLBACK_MAX_VOICES: usize = 64;
 const METRONOME_MAX_VOICES: usize = 8;
+const DEFAULT_MAX_SLOT_COUNT: usize = 16;
+const DEFAULT_MAX_SLOT_BYTES: usize = 64 * 1024 * 1024;
 
 pub trait SynthBackend {
     fn note_on(&mut self, channel: u8, bank: u16, program: u8, key: u8, velocity: u8);
@@ -427,6 +432,8 @@ struct InstrumentSlot {
     id: u64,
     bank: u16,
     program: u8,
+    approx_bytes: usize,
+    last_used: u64,
     synth: Synthesizer,
 }
 
@@ -434,6 +441,8 @@ struct SampleInstrumentSlot {
     id: u64,
     bank: u16,
     program: u8,
+    approx_bytes: usize,
+    last_used: u64,
     instrument: SamplerInstrument,
 }
 
@@ -444,6 +453,11 @@ pub struct SlottedSynthRouter {
     slots: Vec<InstrumentSlot>,
     sample_slots: Vec<SampleInstrumentSlot>,
     next_slot_id: u64,
+    access_clock: u64,
+    max_slot_count: usize,
+    max_slot_bytes: usize,
+    evicted_count: u64,
+    pinned_programs: BTreeSet<(u16, u8)>,
     channel_bank: [u16; MIDI_CHANNEL_COUNT],
     channel_program: [u8; MIDI_CHANNEL_COUNT],
     active_targets: [[VoiceTarget; 128]; MIDI_CHANNEL_COUNT],
@@ -463,6 +477,11 @@ impl SlottedSynthRouter {
             slots: Vec::new(),
             sample_slots: Vec::new(),
             next_slot_id: 1,
+            access_clock: 1,
+            max_slot_count: DEFAULT_MAX_SLOT_COUNT,
+            max_slot_bytes: DEFAULT_MAX_SLOT_BYTES,
+            evicted_count: 0,
+            pinned_programs: BTreeSet::new(),
             channel_bank: [0; MIDI_CHANNEL_COUNT],
             channel_program: [0; MIDI_CHANNEL_COUNT],
             active_targets: [[VoiceTarget::None; 128]; MIDI_CHANNEL_COUNT],
@@ -517,6 +536,8 @@ impl SlottedSynthRouter {
 
         let slot_id = self.next_slot_id;
         self.next_slot_id = self.next_slot_id.saturating_add(1);
+        let used_at = self.bump_clock();
+        let approx_bytes = sf2_bytes.len();
 
         if let Some(existing) = self
             .slots
@@ -524,16 +545,21 @@ impl SlottedSynthRouter {
             .find(|s| s.bank == bank && s.program == program)
         {
             existing.id = slot_id;
+            existing.approx_bytes = approx_bytes;
+            existing.last_used = used_at;
             existing.synth = synth;
         } else {
             self.slots.push(InstrumentSlot {
                 id: slot_id,
                 bank,
                 program,
+                approx_bytes,
+                last_used: used_at,
                 synth,
             });
         }
 
+        self.evict_lru_if_needed();
         Ok(())
     }
 
@@ -545,6 +571,8 @@ impl SlottedSynthRouter {
     pub fn mount_sample_slot(&mut self, bank: u16, program: u8, zones: Vec<SampleZone>) {
         let slot_id = self.next_slot_id;
         self.next_slot_id = self.next_slot_id.saturating_add(1);
+        let used_at = self.bump_clock();
+        let approx_bytes = estimate_zones_bytes(&zones);
         let instrument = SamplerInstrument::new(self.sample_rate, zones);
 
         if let Some(existing) = self
@@ -553,25 +581,35 @@ impl SlottedSynthRouter {
             .find(|s| s.bank == bank && s.program == program)
         {
             existing.id = slot_id;
+            existing.approx_bytes = approx_bytes;
+            existing.last_used = used_at;
             existing.instrument = instrument;
         } else {
             self.sample_slots.push(SampleInstrumentSlot {
                 id: slot_id,
                 bank,
                 program,
+                approx_bytes,
+                last_used: used_at,
                 instrument,
             });
         }
+        self.evict_lru_if_needed();
     }
 
     /// Appends a key/velocity sample zone onto `(bank, program)` (creating the slot if absent).
     pub fn add_sample_zone(&mut self, bank: u16, program: u8, zone: SampleZone) {
+        let added_bytes = estimate_zone_bytes(&zone);
+        let used_at = self.bump_clock();
         if let Some(existing) = self
             .sample_slots
             .iter_mut()
             .find(|s| s.bank == bank && s.program == program)
         {
             existing.instrument.add_zone(zone);
+            existing.approx_bytes = existing.approx_bytes.saturating_add(added_bytes);
+            existing.last_used = used_at;
+            self.evict_lru_if_needed();
             return;
         }
         self.mount_sample_slot(bank, program, vec![zone]);
@@ -582,8 +620,150 @@ impl SlottedSynthRouter {
             .retain(|s| !(s.bank == bank && s.program == program));
     }
 
+    pub fn set_slot_budget(&mut self, max_slot_count: usize, max_slot_bytes: usize) {
+        self.max_slot_count = max_slot_count;
+        self.max_slot_bytes = max_slot_bytes;
+        self.evict_lru_if_needed();
+    }
+
+    /// Marks the active score's `(bank, program)` pairs as pinned so LRU eviction preserves them
+    /// while touching their recency clock for instant cross-score reuse.
+    pub fn set_pinned_programs(&mut self, programs: impl IntoIterator<Item = (u16, u8)>) {
+        self.pinned_programs.clear();
+        let used_at = self.bump_clock();
+        for pair in programs {
+            self.pinned_programs.insert(pair);
+            for slot in &mut self.slots {
+                if (slot.bank, slot.program) == pair {
+                    slot.last_used = used_at;
+                }
+            }
+            for s_slot in &mut self.sample_slots {
+                if (s_slot.bank, s_slot.program) == pair {
+                    s_slot.last_used = used_at;
+                }
+            }
+        }
+        self.evict_lru_if_needed();
+    }
+
+    pub fn slot_memory_stats(&self) -> SlotMemoryStats {
+        let mut loaded_slots = Vec::with_capacity(self.slots.len() + self.sample_slots.len());
+        let mut approx_bytes = 0_usize;
+
+        for s in &self.slots {
+            approx_bytes = approx_bytes.saturating_add(s.approx_bytes);
+            loaded_slots.push(LoadedSlotKey {
+                bank: s.bank,
+                program: s.program,
+                kind: "sf2".to_owned(),
+                approx_bytes: s.approx_bytes,
+            });
+        }
+        for s in &self.sample_slots {
+            approx_bytes = approx_bytes.saturating_add(s.approx_bytes);
+            loaded_slots.push(LoadedSlotKey {
+                bank: s.bank,
+                program: s.program,
+                kind: "sampler".to_owned(),
+                approx_bytes: s.approx_bytes,
+            });
+        }
+
+        SlotMemoryStats {
+            sf2_slot_count: self.slots.len(),
+            sample_slot_count: self.sample_slots.len(),
+            approx_bytes,
+            max_slot_count: self.max_slot_count,
+            max_slot_bytes: self.max_slot_bytes,
+            evicted_count: self.evicted_count,
+            loaded_slots,
+        }
+    }
+
     pub fn loaded_sample_slot_count(&self) -> usize {
         self.sample_slots.len()
+    }
+
+    fn bump_clock(&mut self) -> u64 {
+        self.access_clock = self.access_clock.saturating_add(1);
+        self.access_clock
+    }
+
+    fn total_slot_bytes(&self) -> usize {
+        let sf2_b: usize = self.slots.iter().map(|s| s.approx_bytes).sum();
+        let smp_b: usize = self.sample_slots.iter().map(|s| s.approx_bytes).sum();
+        sf2_b.saturating_add(smp_b)
+    }
+
+    fn is_target_sounding(&self, target: VoiceTarget) -> bool {
+        for ch_targets in &self.active_targets {
+            if ch_targets.contains(&target) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evicts least-recently-used unpinned, silent slots until within both count and byte budgets.
+    fn evict_lru_if_needed(&mut self) {
+        loop {
+            let count_over = self.max_slot_count > 0
+                && (self.slots.len() + self.sample_slots.len()) > self.max_slot_count;
+            let bytes_over =
+                self.max_slot_bytes > 0 && self.total_slot_bytes() > self.max_slot_bytes;
+            if !count_over && !bytes_over {
+                break;
+            }
+
+            let mut best_sf2: Option<(usize, u64)> = None;
+            for (idx, s) in self.slots.iter().enumerate() {
+                if self.pinned_programs.contains(&(s.bank, s.program)) {
+                    continue;
+                }
+                if self.is_target_sounding(VoiceTarget::Slot(s.id)) {
+                    continue;
+                }
+                if best_sf2.map_or(true, |(_, best_ts)| s.last_used < best_ts) {
+                    best_sf2 = Some((idx, s.last_used));
+                }
+            }
+
+            let mut best_sample: Option<(usize, u64)> = None;
+            for (idx, s) in self.sample_slots.iter().enumerate() {
+                if self.pinned_programs.contains(&(s.bank, s.program)) {
+                    continue;
+                }
+                if s.instrument.active_voice_count() > 0
+                    || self.is_target_sounding(VoiceTarget::SampleSlot(s.id))
+                {
+                    continue;
+                }
+                if best_sample.map_or(true, |(_, best_ts)| s.last_used < best_ts) {
+                    best_sample = Some((idx, s.last_used));
+                }
+            }
+
+            match (best_sf2, best_sample) {
+                (Some((si, st)), Some((mi, mt))) => {
+                    if st <= mt {
+                        self.slots.swap_remove(si);
+                    } else {
+                        self.sample_slots.swap_remove(mi);
+                    }
+                    self.evicted_count = self.evicted_count.saturating_add(1);
+                }
+                (Some((si, _)), None) => {
+                    self.slots.swap_remove(si);
+                    self.evicted_count = self.evicted_count.saturating_add(1);
+                }
+                (None, Some((mi, _))) => {
+                    self.sample_slots.swap_remove(mi);
+                    self.evicted_count = self.evicted_count.saturating_add(1);
+                }
+                (None, None) => break, // All remaining slots are pinned or actively sounding.
+            }
+        }
     }
 
     pub fn loaded_slot_count(&self) -> usize {
@@ -622,11 +802,13 @@ impl SynthBackend for SlottedSynthRouter {
         }
 
         // Priority 1: Custom Sampler slot bound to (bank, program).
+        let used_at = self.bump_clock();
         if let Some(sample_slot) = self
             .sample_slots
             .iter_mut()
             .find(|s| s.bank == bank && s.program == program)
         {
+            sample_slot.last_used = used_at;
             sample_slot.instrument.note_on(channel, key, velocity);
             self.active_targets[ch][k] = VoiceTarget::SampleSlot(sample_slot.id);
             return;
@@ -638,6 +820,7 @@ impl SynthBackend for SlottedSynthRouter {
             .iter_mut()
             .find(|s| s.bank == bank && s.program == program)
         {
+            slot.last_used = used_at;
             slot.synth
                 .process_midi_message(ch as i32, 0x90, k as i32, i32::from(velocity & 0x7F));
             self.active_targets[ch][k] = VoiceTarget::Slot(slot.id);
@@ -826,4 +1009,17 @@ fn sanitize_sample(value: f32) -> f32 {
     } else {
         value.clamp(-2.0, 2.0)
     }
+}
+
+fn estimate_zone_bytes(zone: &SampleZone) -> usize {
+    let l = zone.samples_l.len().saturating_mul(2);
+    let r = zone
+        .samples_r
+        .as_ref()
+        .map_or(0, |v| v.len().saturating_mul(2));
+    l.saturating_add(r)
+}
+
+fn estimate_zones_bytes(zones: &[SampleZone]) -> usize {
+    zones.iter().map(estimate_zone_bytes).sum()
 }

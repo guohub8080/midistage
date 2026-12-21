@@ -9,6 +9,7 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use midistage_core::{
     LoadSummary, MidiStageEngine, PlaybackScore, PlayheadSnapshot, RawMidiPacket, SampleZoneConfig,
+    SlotMemoryStats,
 };
 
 use crate::error::{CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiPortInfo, NativeMidiStatus};
@@ -59,6 +60,13 @@ enum AudioCommand {
     UnloadSampleSlot {
         bank: u16,
         program: u8,
+    },
+    SetSlotBudget {
+        max_slot_count: usize,
+        max_slot_bytes: usize,
+    },
+    GetSlotStats {
+        reply: Sender<SlotMemoryStats>,
     },
     Play,
     Pause,
@@ -371,6 +379,27 @@ impl NativeMidiStage {
         self.audio_cmd_tx
             .send(AudioCommand::UnloadSampleSlot { bank, program })
             .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn set_slot_budget(
+        &self,
+        max_slot_count: usize,
+        max_slot_bytes: usize,
+    ) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::SetSlotBudget {
+                max_slot_count,
+                max_slot_bytes,
+            })
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn slot_memory_stats(&self) -> Result<SlotMemoryStats, NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::GetSlotStats { reply })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)
     }
 
     pub fn play(&self) -> Result<(), NativeError> {
@@ -843,6 +872,15 @@ fn process_audio_block(
             }
             AudioCommand::UnloadSampleSlot { bank, program } => {
                 engine.unload_sample_slot(bank, program);
+            }
+            AudioCommand::SetSlotBudget {
+                max_slot_count,
+                max_slot_bytes,
+            } => {
+                engine.set_slot_budget(max_slot_count, max_slot_bytes);
+            }
+            AudioCommand::GetSlotStats { reply } => {
+                let _ = reply.send(engine.slot_memory_stats());
             }
             AudioCommand::Play => engine.play(),
             AudioCommand::Pause => engine.pause(),

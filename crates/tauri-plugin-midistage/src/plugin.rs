@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use midistage_core::{LoadSummary, PlaybackScore, PlayheadSnapshot, SampleZoneConfig};
+use midistage_core::{
+    LoadSummary, PlaybackScore, PlayheadSnapshot, SampleZoneConfig, SlotMemoryStats,
+};
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{Manager, Runtime, State};
 
@@ -213,6 +215,20 @@ fn unload_sample_slot(
 }
 
 #[tauri::command]
+fn set_slot_budget(
+    state: State<'_, PluginState>,
+    max_slot_count: usize,
+    max_slot_bytes: usize,
+) -> Result<(), NativeError> {
+    state.with_stage(|stage| stage.set_slot_budget(max_slot_count, max_slot_bytes))
+}
+
+#[tauri::command]
+fn get_slot_stats(state: State<'_, PluginState>) -> Result<SlotMemoryStats, NativeError> {
+    state.with_stage(|stage| stage.slot_memory_stats())
+}
+
+#[tauri::command]
 fn play(state: State<'_, PluginState>) -> Result<(), NativeError> {
     state.with_stage(|stage| stage.play())
 }
@@ -316,6 +332,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             load_sample_wav_file,
             load_sample_pcm_slot,
             unload_sample_slot,
+            set_slot_budget,
+            get_slot_stats,
             play,
             pause,
             stop,

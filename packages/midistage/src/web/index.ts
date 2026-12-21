@@ -31,6 +31,17 @@ export {
   SingleFileSoundBankProvider,
   SplitManifestSoundBankProvider,
 } from "../soundbank.js"
+export {
+  BrowserCacheApiSoundBankCache,
+  createDefaultSoundBankCache,
+  IndexedDbSoundBankCache,
+  MemorySoundBankCache,
+} from "../soundbank-cache.js"
+export type {
+  SoundBankCache,
+  SoundBankCacheEntry,
+  SoundBankCacheOptions,
+} from "../soundbank-cache.js"
 export type * from "../types.js"
 
 export interface WebPlayerInternalOptions extends WebPlayerOptions {
@@ -123,6 +134,7 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
       requiredPrograms: summary.requiredPrograms,
       loadFullSoundFont: (bytes: Uint8Array) => activeEngine.loadSoundFontFull(bytes),
       loadSoundFontSlot: (slot: SoundFontSlotTarget) => activeEngine.loadSoundFontSlot(slot),
+      getSlotStats: () => activeEngine.getSlotStats(),
     })
   }
 
@@ -155,6 +167,8 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     loadSampleZone: (sampleOpts: SampleZoneLoadOptions) => activeEngine.loadSampleZone(sampleOpts),
     unloadSampleSlot: (slot: { bank: number; program: number }) =>
       activeEngine.unloadSampleSlot(slot),
+    setSlotBudget: (budget) => activeEngine.setSlotBudget(budget),
+    getSlotStats: () => activeEngine.getSlotStats(),
     play: () => activeEngine.play(),
     pause: () => activeEngine.pause(),
     stop: () => activeEngine.stop(),

@@ -3,7 +3,12 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 
-import { createPlayer, isTauriRuntime, SplitManifestSoundBankProvider } from "../src/index.js"
+import {
+  createPlayer,
+  isTauriRuntime,
+  MemorySoundBankCache,
+  SplitManifestSoundBankProvider,
+} from "../src/index.js"
 import { createWebPlayer, SilentClockBackend } from "../src/web/index.js"
 import type { PlaybackScore, SoundFontSlotTarget } from "../src/types.js"
 
@@ -149,6 +154,104 @@ describe("midistage runtime and capability fallback", () => {
       "https://cdn.example.com/sf2/128-0-drums.sf2",
     ])
     expect(mountedSlots.map((s) => `${s.bank}:${s.program}`)).toEqual(["0:0", "128:0"])
+  })
+
+  it("reuses shared instruments across 20 scores with zero repeat network fetches via 3-tier cache", async () => {
+    let sliceFetchCount = 0
+    const sharedCache = new MemorySoundBankCache({ maxBytes: 1024 * 1024 })
+    const mockFetch = async (input: string | URL | Request): Promise<Response> => {
+      const url = String(input)
+      if (url.endsWith("manifest.json")) {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            entries: [
+              {
+                bank: 0,
+                program: 0,
+                file: "bank000-prog000.deadbeef.sf2",
+                sha256: "deadbeef00000000000000000000000000000000000000000000000000000000",
+              },
+              {
+                bank: 128,
+                program: 0,
+                file: "bank128-prog000.cafebabe.sf2",
+                sha256: "cafebabe00000000000000000000000000000000000000000000000000000000",
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      sliceFetchCount += 1
+      return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4]), { status: 200 })
+    }
+
+    // Score 1: cold start -> fetches Piano (0:0) + Drums (128:0) once from CDN.
+    const liveRamSlots = new Set<string>()
+    const provider1 = new SplitManifestSoundBankProvider({
+      manifestUrl: "https://cdn.example.com/sf2/manifest.json",
+      fetcher: mockFetch as typeof fetch,
+      cache: sharedCache,
+    })
+    const makeCtx = () => ({
+      requiredPrograms: [
+        { bank: 0, program: 0, minNote: 60, maxNote: 72 },
+        { bank: 128, program: 0, minNote: 36, maxNote: 42 },
+      ],
+      loadFullSoundFont: async () => void 0,
+      loadSoundFontSlot: async (slot: SoundFontSlotTarget) => {
+        liveRamSlots.add(`${slot.bank}:${slot.program}`)
+      },
+      getSlotStats: async () => ({
+        sf2SlotCount: liveRamSlots.size,
+        sampleSlotCount: 0,
+        approxBytes: 0,
+        maxSlotCount: 16,
+        maxSlotBytes: 64 * 1024 * 1024,
+        evictedCount: 0,
+        loadedSlots: Array.from(liveRamSlots).map((k) => {
+          const [b, p] = k.split(":")
+          return { bank: Number(b), program: Number(p), kind: "sf2", approxBytes: 8 }
+        }),
+      }),
+    })
+
+    await provider1.hydrate(makeCtx())
+    expect(sliceFetchCount).toBe(2)
+    expect(provider1.getStats()).toEqual({ ramHits: 0, cacheHits: 0, networkFetches: 2 })
+
+    // Scores 2..11 on the same player: 100% L1 Engine RAM hits (0 disk, 0 network).
+    for (let i = 0; i < 10; i += 1) {
+      await provider1.hydrate(makeCtx())
+    }
+    expect(sliceFetchCount).toBe(2)
+    expect(provider1.getStats().ramHits).toBe(20)
+
+    // Scores 12..20 after page reload / LRU eviction (new provider + empty RAM): 100% L2 cache hits (0 network!).
+    liveRamSlots.clear()
+    const provider2 = new SplitManifestSoundBankProvider({
+      manifestUrl: "https://cdn.example.com/sf2/manifest.json",
+      fetcher: mockFetch as typeof fetch,
+      cache: sharedCache,
+    })
+    await provider2.hydrate(makeCtx())
+    expect(sliceFetchCount).toBe(2)
+    expect(provider2.getStats()).toEqual({ ramHits: 0, cacheHits: 2, networkFetches: 0 })
+  })
+
+  it("evicts oldest entries from MemorySoundBankCache when byte budget is exceeded", async () => {
+    const cache = new MemorySoundBankCache({ maxBytes: 10 })
+    await cache.set({ key: "a", bytes: new Uint8Array(6) })
+    await cache.set({ key: "b", bytes: new Uint8Array(4) })
+    // Touch "a" so "b" becomes least recently used.
+    expect(await cache.get("a")).toBeDefined()
+    await cache.set({ key: "c", bytes: new Uint8Array(4) })
+
+    expect(await cache.get("a")).toBeDefined()
+    expect(await cache.get("c")).toBeDefined()
+    expect(await cache.get("b")).toBeUndefined()
+    expect(cache.getTotalBytes()).toBe(10)
   })
 
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {

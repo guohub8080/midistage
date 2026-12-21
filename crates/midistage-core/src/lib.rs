@@ -14,10 +14,10 @@ pub use error::MidistageError;
 pub use meter::TimeSigMap;
 pub use midi_parser::{build_from_score, parse_smf, ParsedSequence};
 pub use model::{
-    BarBeatPosition, LoadSummary, MetronomeAccent, MetronomeBeat, PlaybackScore, PlayheadSnapshot,
-    RawMidiPacket, RequiredProgram, ScoreControlEvent, ScoreControlKind, ScoreNote, ScoreTrack,
-    TempoCurveKind, TempoPoint, TimeSignaturePoint, TimelineEvent, TimelineEventKind, TrackSummary,
-    DRUM_BANK, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
+    BarBeatPosition, LoadSummary, LoadedSlotKey, MetronomeAccent, MetronomeBeat, PlaybackScore,
+    PlayheadSnapshot, RawMidiPacket, RequiredProgram, ScoreControlEvent, ScoreControlKind,
+    ScoreNote, ScoreTrack, SlotMemoryStats, TempoCurveKind, TempoPoint, TimeSignaturePoint,
+    TimelineEvent, TimelineEventKind, TrackSummary, DRUM_BANK, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
 };
 pub use sampler::{
     parse_wav_pcm, DecodedWav, SampleLoopMode, SampleZone, SampleZoneConfig, SamplerInstrument,

@@ -17,6 +17,8 @@ import type {
   PlayheadListener,
   PlayheadSnapshot,
   SampleZoneLoadOptions,
+  SlotBudgetOptions,
+  SlotMemoryStats,
   SoundBankProvider,
   SoundFontSlotTarget,
   TrackMuteOptions,
@@ -150,6 +152,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       requiredPrograms: summary.requiredPrograms,
       loadFullSoundFont: loadSoundFontFull,
       loadSoundFontSlot,
+      getSlotStats: () => invoke<SlotMemoryStats>("plugin:midistage|get_slot_stats"),
     })
   }
 
@@ -257,6 +260,12 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
         bank: slot.bank,
         program: slot.program,
       }),
+    setSlotBudget: (budget: SlotBudgetOptions) =>
+      invoke<void>("plugin:midistage|set_slot_budget", {
+        maxSlotCount: budget.maxSlotCount,
+        maxSlotBytes: budget.maxSlotBytes,
+      }),
+    getSlotStats: () => invoke<SlotMemoryStats>("plugin:midistage|get_slot_stats"),
     play: () => invoke<void>("plugin:midistage|play"),
     pause: () => invoke<void>("plugin:midistage|pause"),
     stop: () => invoke<void>("plugin:midistage|stop"),

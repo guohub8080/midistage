@@ -10,6 +10,17 @@ export {
   SingleFileSoundBankProvider,
   SplitManifestSoundBankProvider,
 } from "./soundbank.js"
+export {
+  BrowserCacheApiSoundBankCache,
+  createDefaultSoundBankCache,
+  IndexedDbSoundBankCache,
+  MemorySoundBankCache,
+} from "./soundbank-cache.js"
+export type {
+  SoundBankCache,
+  SoundBankCacheEntry,
+  SoundBankCacheOptions,
+} from "./soundbank-cache.js"
 export { createWebPlayer } from "./web/index.js"
 export type * from "./types.js"
 

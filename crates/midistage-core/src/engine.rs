@@ -3,8 +3,8 @@ use crate::error::MidistageError;
 use crate::meter::TimeSigMap;
 use crate::midi_parser::{build_from_score, parse_smf, ParsedSequence};
 use crate::model::{
-    LoadSummary, MetronomeBeat, PlaybackScore, PlayheadSnapshot, RawMidiPacket, TimelineEvent,
-    TimelineEventKind, TrackSummary, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
+    LoadSummary, MetronomeBeat, PlaybackScore, PlayheadSnapshot, RawMidiPacket, SlotMemoryStats,
+    TimelineEvent, TimelineEventKind, TrackSummary, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
 };
 use crate::sampler::{SampleZone, SampleZoneConfig};
 use crate::synth::{SlottedSynthRouter, SynthBackend};
@@ -189,6 +189,14 @@ impl MidiStageEngine {
 
     pub fn unload_sample_slot(&mut self, bank: u16, program: u8) {
         self.synth.unmount_sample_slot(bank, program);
+    }
+
+    pub fn set_slot_budget(&mut self, max_slot_count: usize, max_slot_bytes: usize) {
+        self.synth.set_slot_budget(max_slot_count, max_slot_bytes);
+    }
+
+    pub fn slot_memory_stats(&self) -> SlotMemoryStats {
+        self.synth.slot_memory_stats()
     }
 
     pub fn set_emit_external_midi(&mut self, enabled: bool) {
@@ -663,6 +671,14 @@ impl MidiStageEngine {
         self.is_playing = false;
         self.release_all_active_notes(0, true);
 
+        // Pin instruments required by the newly loaded score so LRU keeps them warm & reusable.
+        let required_pairs: Vec<(u16, u8)> = seq
+            .required_programs
+            .iter()
+            .map(|req| (req.bank, req.program))
+            .collect();
+        self.synth.set_pinned_programs(required_pairs);
+
         self.ppqn = seq.ppqn;
         self.duration_ticks = seq.duration_ticks;
         self.duration_seconds = seq.tempo_map.tick_to_seconds(seq.duration_ticks as f64);
@@ -1016,5 +1032,77 @@ mod tests {
         assert!((summary.duration_seconds - 0.5).abs() < 1e-6);
         assert_eq!(summary.required_programs.len(), 1);
         assert_eq!(summary.required_programs[0].min_note, 60);
+    }
+
+    #[test]
+    fn lru_evicts_unused_unpinned_slots_while_reusing_shared_instruments() {
+        let mut engine = MidiStageEngine::new(48_000).unwrap();
+        engine.set_slot_budget(2, 64 * 1024 * 1024);
+
+        // Load Score 1 requiring Piano (0:0) and Drums (128:0).
+        engine.load_score(&sample_score()).unwrap();
+        let pcm = vec![1000_i16; 256];
+        engine
+            .load_sample_pcm_slot(0, 0, &pcm, 1, 48_000, SampleZoneConfig::default(), true)
+            .unwrap();
+        engine
+            .load_sample_pcm_slot(128, 0, &pcm, 1, 48_000, SampleZoneConfig::default(), true)
+            .unwrap();
+        assert_eq!(engine.slot_memory_stats().sample_slot_count, 2);
+
+        // Switch to Score 2 that only requires Piano (0:0) and Flute (0:73).
+        // Piano (0:0) stays pinned & reused in RAM; mounting Flute (0:73) evicts unpinned Drums (128:0)!
+        let score2 = PlaybackScore {
+            ppqn: 480,
+            time_signatures: vec![],
+            tempo_events: vec![],
+            tracks: vec![
+                ScoreTrack {
+                    id: "p".to_owned(),
+                    name: "Piano".to_owned(),
+                    default_channel: 0,
+                    default_bank: 0,
+                    default_program: 0,
+                    notes: vec![ScoreNote {
+                        start_tick: 0,
+                        duration_ticks: 240,
+                        pitch: 60,
+                        velocity: 100,
+                        channel: None,
+                        note_id: None,
+                        measure_id: None,
+                    }],
+                    controls: vec![],
+                },
+                ScoreTrack {
+                    id: "f".to_owned(),
+                    name: "Flute".to_owned(),
+                    default_channel: 1,
+                    default_bank: 0,
+                    default_program: 73,
+                    notes: vec![ScoreNote {
+                        start_tick: 0,
+                        duration_ticks: 240,
+                        pitch: 72,
+                        velocity: 100,
+                        channel: None,
+                        note_id: None,
+                        measure_id: None,
+                    }],
+                    controls: vec![],
+                },
+            ],
+        };
+        engine.load_score(&score2).unwrap();
+        engine
+            .load_sample_pcm_slot(0, 73, &pcm, 1, 48_000, SampleZoneConfig::default(), true)
+            .unwrap();
+
+        let stats = engine.slot_memory_stats();
+        assert_eq!(stats.sample_slot_count, 2);
+        assert_eq!(stats.evicted_count, 1);
+        assert!(stats.loaded_slots.iter().any(|s| s.bank == 0 && s.program == 0));
+        assert!(stats.loaded_slots.iter().any(|s| s.bank == 0 && s.program == 73));
+        assert!(!stats.loaded_slots.iter().any(|s| s.bank == 128 && s.program == 0));
     }
 }

@@ -172,10 +172,33 @@ export interface SampleZoneLoadOptions {
   channels?: number
 }
 
+export interface LoadedSlotKey {
+  bank: number
+  program: number
+  kind: string
+  approxBytes: number
+}
+
+export interface SlotMemoryStats {
+  sf2SlotCount: number
+  sampleSlotCount: number
+  approxBytes: number
+  maxSlotCount: number
+  maxSlotBytes: number
+  evictedCount: number
+  loadedSlots: LoadedSlotKey[]
+}
+
+export interface SlotBudgetOptions {
+  maxSlotCount: number
+  maxSlotBytes: number
+}
+
 export interface SoundBankHydrationContext {
   requiredPrograms: RequiredProgram[]
   loadFullSoundFont: (bytes: Uint8Array) => Promise<void>
   loadSoundFontSlot: (slot: SoundFontSlotTarget) => Promise<void>
+  getSlotStats?: () => Promise<SlotMemoryStats>
 }
 
 export interface SoundBankProvider {
@@ -220,6 +243,8 @@ export interface PlayerClient {
   unloadSoundFontSlot: (slot: { bank: number; program: number }) => Promise<void>
   loadSampleZone: (options: SampleZoneLoadOptions) => Promise<void>
   unloadSampleSlot: (slot: { bank: number; program: number }) => Promise<void>
+  setSlotBudget: (budget: SlotBudgetOptions) => Promise<void>
+  getSlotStats: () => Promise<SlotMemoryStats>
   play: () => Promise<void>
   pause: () => Promise<void>
   stop: () => Promise<void>

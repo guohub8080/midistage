@@ -3,13 +3,13 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use midistage_sf2_split::split_soundfont_file;
+use midistage_sf2_split::{split_soundfont_file_with_options, SplitOptions};
 
 fn print_usage() {
     eprintln!(
-        "Usage: midistage-sf2-split <input.sf2> --out <output-dir> [--preset <bank>:<program>]..."
+        "Usage: midistage-sf2-split <input.sf2> --out <output-dir> [--preset <bank>:<program>]... [--plain-filenames]"
     );
-    eprintln!("  Splits a SoundFont 2 (.sf2) into per-instrument .sf2 slices + manifest.json.");
+    eprintln!("  Splits a SoundFont 2 (.sf2) into content-hashed per-instrument .sf2 slices + manifest.json.");
     eprintln!("  Example: midistage-sf2-split gm.sf2 --out ./cdn-sf2 --preset 0:0 --preset 128:0");
 }
 
@@ -39,10 +39,14 @@ fn main() -> ExitCode {
     let mut input_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut filter = BTreeSet::new();
+    let mut options = SplitOptions::default();
 
     let mut idx = 0_usize;
     while idx < args.len() {
         match args[idx].as_str() {
+            "--plain-filenames" => {
+                options.should_hash_filenames = false;
+            }
             "--out" | "-o" => {
                 idx += 1;
                 let Some(dir) = args.get(idx) else {
@@ -96,7 +100,7 @@ fn main() -> ExitCode {
         Some(&filter)
     };
 
-    match split_soundfont_file(&in_path, &target_dir, filter_ref) {
+    match split_soundfont_file_with_options(&in_path, &target_dir, filter_ref, options) {
         Ok(manifest) => {
             println!(
                 "[OK] Sliced {} presets into {} (manifest.json written)",

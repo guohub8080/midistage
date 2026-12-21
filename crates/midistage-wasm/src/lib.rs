@@ -439,6 +439,38 @@ pub unsafe extern "C" fn ms_unload_sample_slot(
     0
 }
 
+/// Configures maximum retained instrument slot count and byte budget for LRU eviction.
+///
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_set_slot_budget(
+    handle: *mut WasmHandle,
+    max_slot_count: u32,
+    max_slot_bytes: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine
+        .set_slot_budget(max_slot_count as usize, max_slot_bytes as usize);
+    h.clear_error();
+    0
+}
+
+/// Serializes `SlotMemoryStats` JSON into `ms_result_ptr` / `ms_result_len`.
+///
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_slot_stats_json(handle: *mut WasmHandle) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let stats = h.engine.slot_memory_stats();
+    h.set_result_json(&stats)
+}
+
 /// # Safety
 /// `handle` must be valid.
 #[no_mangle]

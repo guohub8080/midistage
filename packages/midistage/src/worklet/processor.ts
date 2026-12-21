@@ -55,6 +55,8 @@ interface MidiStageWasmExports {
     pcmByteLen: number,
   ) => number
   ms_unload_sample_slot: (handle: number, bank: number, program: number) => number
+  ms_set_slot_budget: (handle: number, maxSlotCount: number, maxSlotBytes: number) => number
+  ms_slot_stats_json: (handle: number) => number
   ms_play: (handle: number) => number
   ms_pause: (handle: number) => number
   ms_stop: (handle: number) => number
@@ -429,6 +431,17 @@ class MidiStageWorkletProcessor extends BaseWorkletProcessor {
         const payload = msg.payload as { bank: number; program: number }
         this.#assertRc(wasm.ms_unload_sample_slot(this.#handle, payload.bank, payload.program))
         return void 0
+      }
+      case "set-slot-budget": {
+        const payload = msg.payload as { maxSlotCount: number; maxSlotBytes: number }
+        this.#assertRc(
+          wasm.ms_set_slot_budget(this.#handle, payload.maxSlotCount, payload.maxSlotBytes),
+        )
+        return void 0
+      }
+      case "get-slot-stats": {
+        this.#assertRc(wasm.ms_slot_stats_json(this.#handle))
+        return JSON.parse(this.#readResultString())
       }
       case "play":
         this.#assertRc(wasm.ms_play(this.#handle))

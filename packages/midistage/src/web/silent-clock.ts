@@ -10,6 +10,8 @@ import type {
   PlayheadListener,
   PlayheadSnapshot,
   SampleZoneLoadOptions,
+  SlotBudgetOptions,
+  SlotMemoryStats,
   SoundFontSlotTarget,
   TrackMuteOptions,
   TrackSoloOptions,
@@ -132,6 +134,22 @@ export class SilentClockBackend {
 
   async unloadSampleSlot(_slot: { bank: number; program: number }): Promise<void> {
     // Silent clock does not synthesize audio.
+  }
+
+  async setSlotBudget(_budget: SlotBudgetOptions): Promise<void> {
+    // Silent clock holds no audio slots.
+  }
+
+  async getSlotStats(): Promise<SlotMemoryStats> {
+    return {
+      sf2SlotCount: 0,
+      sampleSlotCount: 0,
+      approxBytes: 0,
+      maxSlotCount: 16,
+      maxSlotBytes: 64 * 1024 * 1024,
+      evictedCount: 0,
+      loadedSlots: [],
+    }
   }
 
   async play(): Promise<void> {

@@ -1,7 +1,8 @@
 pub mod error;
 pub mod sf2;
+pub mod sha256;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub use error::SplitError;
 pub use sf2::{ParsedSf2, PresetHeader};
+pub use sha256::sha256_hex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +20,7 @@ pub struct ManifestEntry {
     pub name: String,
     pub file: String,
     pub bytes: usize,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,17 +37,42 @@ pub struct SlicedPreset {
     pub name: String,
     pub file_name: String,
     pub bytes: Vec<u8>,
+    pub sha256: String,
 }
 
-/// Splits an in-memory `.sf2` soundbank into per-`(bank, program)` standalone `.sf2` slices.
-/// When `filter` is `Some`, only presets whose `(bank, program)` appear in `filter` are emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitOptions {
+    /// Appends 8-char SHA-256 hash into filenames (`bank000-prog000.<sha8>.sf2`) for immutable CDN caching.
+    pub should_hash_filenames: bool,
+}
+
+impl Default for SplitOptions {
+    fn default() -> Self {
+        Self {
+            should_hash_filenames: true,
+        }
+    }
+}
+
+/// Splits an in-memory `.sf2` soundbank into per-`(bank, program)` standalone `.sf2` slices
+/// with content-addressed SHA-256 fingerprints and deduplication of identical slices.
 pub fn split_soundfont_bytes(
     sf2_bytes: &[u8],
     filter: Option<&BTreeSet<(u16, u8)>>,
 ) -> Result<(SplitManifest, Vec<SlicedPreset>), SplitError> {
+    split_soundfont_bytes_with_options(sf2_bytes, filter, SplitOptions::default())
+}
+
+pub fn split_soundfont_bytes_with_options(
+    sf2_bytes: &[u8],
+    filter: Option<&BTreeSet<(u16, u8)>>,
+    options: SplitOptions,
+) -> Result<(SplitManifest, Vec<SlicedPreset>), SplitError> {
     let parsed = ParsedSf2::parse(sf2_bytes)?;
     let mut entries = Vec::new();
     let mut slices = Vec::new();
+    // Deduplicate identical slice payloads across presets by content hash.
+    let mut seen_hashes: BTreeMap<String, String> = BTreeMap::new();
 
     for idx in 0..parsed.preset_count() {
         let header = &parsed.phdr[idx];
@@ -57,23 +85,38 @@ pub fn split_soundfont_bytes(
         }
 
         let name = header.display_name();
-        let file_name = format!("bank{bank:03}-prog{program:03}.sf2");
         let bytes = parsed.slice_preset(idx)?;
         let byte_len = bytes.len();
+        let hash = sha256_hex(&bytes);
+        let short_hash = &hash[..8];
+
+        let file_name = if let Some(existing_file) = seen_hashes.get(&hash) {
+            existing_file.clone()
+        } else {
+            let candidate = if options.should_hash_filenames {
+                format!("bank{bank:03}-prog{program:03}.{short_hash}.sf2")
+            } else {
+                format!("bank{bank:03}-prog{program:03}.sf2")
+            };
+            seen_hashes.insert(hash.clone(), candidate.clone());
+            slices.push(SlicedPreset {
+                bank,
+                program,
+                name: name.clone(),
+                file_name: candidate.clone(),
+                bytes,
+                sha256: hash.clone(),
+            });
+            candidate
+        };
 
         entries.push(ManifestEntry {
             bank,
             program,
-            name: name.clone(),
-            file: file_name.clone(),
-            bytes: byte_len,
-        });
-        slices.push(SlicedPreset {
-            bank,
-            program,
             name,
-            file_name,
-            bytes,
+            file: file_name,
+            bytes: byte_len,
+            sha256: hash,
         });
     }
 
@@ -81,14 +124,23 @@ pub fn split_soundfont_bytes(
     Ok((SplitManifest { version: 1, entries }, slices))
 }
 
-/// Reads an `.sf2` file from disk, writes each sliced preset `.sf2` and `manifest.json` into `out_dir`.
+/// Reads an `.sf2` file from disk, writes each deduplicated preset `.sf2` and `manifest.json` into `out_dir`.
 pub fn split_soundfont_file(
     input_path: &Path,
     out_dir: &Path,
     filter: Option<&BTreeSet<(u16, u8)>>,
 ) -> Result<SplitManifest, SplitError> {
+    split_soundfont_file_with_options(input_path, out_dir, filter, SplitOptions::default())
+}
+
+pub fn split_soundfont_file_with_options(
+    input_path: &Path,
+    out_dir: &Path,
+    filter: Option<&BTreeSet<(u16, u8)>>,
+    options: SplitOptions,
+) -> Result<SplitManifest, SplitError> {
     let raw = fs::read(input_path)?;
-    let (manifest, slices) = split_soundfont_bytes(&raw, filter)?;
+    let (manifest, slices) = split_soundfont_bytes_with_options(&raw, filter, options)?;
 
     fs::create_dir_all(out_dir)?;
     for slice in &slices {
@@ -287,6 +339,10 @@ mod tests {
         assert_eq!(manifest.version, 1);
         assert_eq!(manifest.entries.len(), 3);
         assert_eq!(slices.len(), 3);
+        for entry in &manifest.entries {
+            assert_eq!(entry.sha256.len(), 64);
+            assert!(entry.file.contains(&entry.sha256[..8]));
+        }
 
         // Each single-instrument slice must be strictly smaller than the full 3-instrument bank.
         for slice in &slices {

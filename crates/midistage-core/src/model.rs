@@ -206,6 +206,27 @@ pub struct TimelineEvent {
     pub kind: TimelineEventKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedSlotKey {
+    pub bank: u16,
+    pub program: u8,
+    pub kind: String,
+    pub approx_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotMemoryStats {
+    pub sf2_slot_count: usize,
+    pub sample_slot_count: usize,
+    pub approx_bytes: usize,
+    pub max_slot_count: usize,
+    pub max_slot_bytes: usize,
+    pub evicted_count: u64,
+    pub loaded_slots: Vec<LoadedSlotKey>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetronomeAccent {
     Downbeat,
