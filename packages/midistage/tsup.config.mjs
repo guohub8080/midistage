@@ -21,7 +21,6 @@ export default defineConfig({
   clean: false,
   splitting: false,
   treeshake: true,
-  external: ["@tauri-apps/api", "@tauri-apps/api/core"],
   define: {
     __MIDISTAGE_INLINE_WORKLET_CODE__: JSON.stringify(inlineWorkletCode),
   },

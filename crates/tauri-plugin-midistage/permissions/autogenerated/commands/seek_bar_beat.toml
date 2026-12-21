@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-seek-bar-beat"
+description = "Enables the seek_bar_beat command without any pre-configured scope."
+commands.allow = ["seek_bar_beat"]
+
+[[permission]]
+identifier = "deny-seek-bar-beat"
+description = "Denies the seek_bar_beat command without any pre-configured scope."
+commands.deny = ["seek_bar_beat"]

@@ -460,8 +460,25 @@ export interface WebPlayerOptions {
   probeTimeoutMs?: number
 }
 
+export interface TauriInvokeOptions {
+  headers?: Headers | Record<string, string>
+}
+
+// eslint-disable-next-line max-params -- Tauri 2 invoke(cmd, args, options) signature is fixed by runtime
+export type TauriInvokeFn = <T>(
+  cmd: string,
+  args?: Record<string, unknown> | Uint8Array | ArrayBuffer,
+  options?: TauriInvokeOptions,
+) => Promise<T>
+
 export interface CreatePlayerOptions extends WebPlayerOptions {
   shouldPreferNativeAudio?: boolean
   shouldPreferNativeMidi?: boolean
   preferredNativeOutputDevice?: string
+  /**
+   * Optional custom Tauri 2 invoke function (e.g. bridged into an isolated iframe by a host reader).
+   * When omitted, `midistage` directly calls Tauri 2's built-in `window.__TAURI_INTERNALS__.invoke`
+   * with zero `@tauri-apps/api` package dependency.
+   */
+  tauriInvoke?: TauriInvokeFn
 }

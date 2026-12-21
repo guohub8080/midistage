@@ -1,0 +1,46 @@
+#[cfg(feature = "tauri-plugin")]
+const COMMANDS: &[&str] = &[
+    "init_audio",
+    "switch_output_device",
+    "init_midi",
+    "list_midi_ports",
+    "select_midi_port",
+    "load_midi",
+    "load_score",
+    "load_soundfont_bytes",
+    "load_soundfont_file",
+    "clear_soundfont",
+    "load_soundfont_slot",
+    "unload_soundfont_slot",
+    "load_sample_wav_slot",
+    "load_sample_wav_file",
+    "load_sample_pcm_slot",
+    "unload_sample_slot",
+    "set_slot_budget",
+    "get_slot_stats",
+    "register_soundfont_bytes",
+    "register_soundfont_file",
+    "register_sample_wav",
+    "register_sample_pcm",
+    "has_soundfont",
+    "unregister_soundfont",
+    "list_soundfonts",
+    "play",
+    "pause",
+    "stop",
+    "seek_tick",
+    "seek_seconds",
+    "seek_bar_beat",
+    "set_speed_ratio",
+    "set_transpose",
+    "set_loop_range",
+    "set_track_mute",
+    "set_track_solo",
+    "set_metronome",
+    "get_playhead",
+];
+
+fn main() {
+    #[cfg(feature = "tauri-plugin")]
+    tauri_plugin::Builder::new(COMMANDS).build();
+}

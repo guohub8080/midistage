@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-select-midi-port"
+description = "Enables the select_midi_port command without any pre-configured scope."
+commands.allow = ["select_midi_port"]
+
+[[permission]]
+identifier = "deny-select-midi-port"
+description = "Denies the select_midi_port command without any pre-configured scope."
+commands.deny = ["select_midi_port"]

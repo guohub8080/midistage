@@ -1,4 +1,5 @@
 import { defaultTo } from "es-toolkit/compat"
+import { isFunction } from "es-toolkit/predicate"
 
 import { isTauriRuntime, toErrorMessage } from "./runtime.js"
 import type { CapabilityAttempt, CreatePlayerOptions, PlayerClient } from "./types.js"
@@ -52,7 +53,7 @@ export async function createPlayer(options?: CreatePlayerOptions): Promise<Playe
   const shouldPreferNativeAudio = defaultTo(opts.shouldPreferNativeAudio, true)
   const shouldPreferNativeMidi = defaultTo(opts.shouldPreferNativeMidi, true)
 
-  if (shouldPreferNativeAudio && isTauriRuntime()) {
+  if (shouldPreferNativeAudio && (isTauriRuntime() || isFunction(opts.tauriInvoke))) {
     try {
       const tauriMod = await import("./tauri/index.js")
       return await tauriMod.createTauriPlayer({
@@ -61,6 +62,7 @@ export async function createPlayer(options?: CreatePlayerOptions): Promise<Playe
         soundBankProvider: opts.soundBankProvider,
         soundFontLibrary: opts.soundFontLibrary,
         resolveAssetUrl: opts.resolveAssetUrl,
+        tauriInvoke: opts.tauriInvoke,
       })
     } catch (error: unknown) {
       const reason = toErrorMessage(error)

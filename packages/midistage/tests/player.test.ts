@@ -1,6 +1,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { defaultTo } from "es-toolkit/compat"
 import { describe, expect, it } from "vitest"
 
 import {
@@ -17,6 +18,7 @@ import type {
   PlaybackScore,
   SoundAssetPreloadProgress,
   SoundFontSlotTarget,
+  TauriInvokeOptions,
 } from "../src/types.js"
 
 const sampleScore: PlaybackScore = {
@@ -551,6 +553,138 @@ describe("midistage runtime and capability fallback", () => {
     const abortedReport = await library.preload({ signal: controller.signal })
     expect(abortedReport.failedCount).toBe(1)
     expect(abortedReport.items[0]?.error).toContain("aborted")
+  })
+
+  it("connects directly to Tauri 2 __TAURI_INTERNALS__.invoke with zero @tauri-apps/api and raw binary IPC", async () => {
+    const calls: Array<{
+      cmd: string
+      args: unknown
+      headers?: Headers | Record<string, string>
+    }> = []
+
+    /* eslint-disable max-params -- Tauri 2 invoke(cmd, args, options) signature */
+    const mockTauriInvoke = async <T>(
+      cmd: string,
+      args?: unknown,
+      options?: TauriInvokeOptions,
+    ): Promise<T> => {
+    /* eslint-enable max-params */
+      calls.push({ cmd, args, headers: options?.headers })
+      if (cmd === "plugin:midistage|init_audio") {
+        return {
+          isReady: true,
+          sampleRate: 48_000,
+          deviceName: "Mock WASAPI Shared",
+          attempts: [{ backend: "tauri-native-cpal", isOk: true }],
+        } as T
+      }
+      if (cmd === "plugin:midistage|init_midi") {
+        return {
+          isReady: true,
+          ports: [{ id: "0", index: 0, name: "Mock MIDI Out" }],
+          attempts: [{ backend: "tauri-native-midir", isOk: true }],
+        } as T
+      }
+      if (cmd === "plugin:midistage|has_soundfont") {
+        return false as T
+      }
+      if (cmd === "plugin:midistage|register_soundfont_bytes") {
+        return {
+          id: "国乐/古筝",
+          kind: "sf2",
+          sha256: "abc",
+          approxBytes: 4,
+          presetCount: 1,
+          isReusedFromCache: false,
+        } as T
+      }
+      if (cmd === "plugin:midistage|register_sample_pcm") {
+        return {
+          id: "guohub/pluck",
+          kind: "sampler",
+          sha256: "def",
+          approxBytes: 4,
+          presetCount: 1,
+          isReusedFromCache: false,
+        } as T
+      }
+      if (cmd === "plugin:midistage|load_midi") {
+        return {
+          ppqn: 480,
+          durationTicks: 480,
+          durationSeconds: 0.5,
+          tracks: [],
+          requiredPrograms: [],
+          requiredSoundFonts: [],
+          missingSoundFonts: [],
+        } as T
+      }
+      return void 0 as T
+    }
+
+    Reflect.set(globalThis, "__TAURI_INTERNALS__", { invoke: mockTauriInvoke })
+    try {
+      const player = await createPlayer()
+      const caps = player.getCapabilities()
+      expect(caps.audio.activeBackend).toBe("tauri-native")
+      expect(caps.midi.activeBackend).toBe("tauri-native")
+
+      // 1. Register SoundFont with Unicode ID -> raw Uint8Array body + percent-encoded UTF-8 header.
+      const sf2Payload = new Uint8Array([0x52, 0x49, 0x46, 0x46])
+      await player.loadSoundFont({ id: "国乐/古筝", bytes: sf2Payload })
+      const sf2Call = calls.find((c) => c.cmd === "plugin:midistage|register_soundfont_bytes")
+      expect(sf2Call?.args instanceof Uint8Array).toBe(true)
+      expect(Array.from(sf2Call?.args as Uint8Array)).toEqual([0x52, 0x49, 0x46, 0x46])
+      const sf2Headers = sf2Call?.headers as Record<string, string> | undefined
+      const decodedMeta = JSON.parse(
+        decodeURIComponent(defaultTo(sf2Headers?.["x-midistage-meta"], "")),
+      ) as { id: string }
+      expect(decodedMeta.id).toBe("国乐/古筝")
+
+      // 2. Register PCM sample -> raw little-endian i16 bytes (zero JSON array!).
+      await player.loadSoundFont({
+        id: "guohub/pluck",
+        kind: "sample",
+        pcm: new Int16Array([0x0102, -1]),
+        sampleRate: 48_000,
+        channels: 1,
+      })
+      const pcmCall = calls.find((c) => c.cmd === "plugin:midistage|register_sample_pcm")
+      expect(pcmCall?.args instanceof Uint8Array).toBe(true)
+      expect(Array.from(pcmCall?.args as Uint8Array)).toEqual([0x02, 0x01, 0xff, 0xff])
+
+      // 3. Load MIDI -> raw Uint8Array directly.
+      await player.loadMidi(new Uint8Array([0x4d, 0x54, 0x68, 0x64]))
+      const midiCall = calls.find((c) => c.cmd === "plugin:midistage|load_midi")
+      expect(midiCall?.args instanceof Uint8Array).toBe(true)
+
+      await player.dispose()
+    } finally {
+      Reflect.deleteProperty(globalThis, "__TAURI_INTERNALS__")
+    }
+
+    // 4. When Tauri host has NOT installed tauri-plugin-midistage, fall back cleanly with diagnostics.
+    Reflect.set(globalThis, "__TAURI_INTERNALS__", {
+      invoke: async () => {
+        throw new Error("plugin midistage not found")
+      },
+    })
+    try {
+      const fallbackPlayer = await createPlayer()
+      const caps = fallbackPlayer.getCapabilities()
+      expect(caps.audio.activeBackend).toBe("silent-clock")
+      expect(caps.audio.attempts[0]?.backend).toBe("tauri-native")
+      expect(caps.audio.attempts[0]?.isOk).toBe(false)
+      expect(caps.audio.attempts[0]?.reason).toContain("plugin midistage not found")
+      await fallbackPlayer.dispose()
+    } finally {
+      Reflect.deleteProperty(globalThis, "__TAURI_INTERNALS__")
+    }
+
+    // 5. Custom tauriInvoke injection works even without window.__TAURI_INTERNALS__ (sandboxed iframe bridge).
+    const iframePlayer = await createPlayer({ tauriInvoke: mockTauriInvoke })
+    expect(iframePlayer.getCapabilities().audio.activeBackend).toBe("tauri-native")
+    await iframePlayer.dispose()
   })
 
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-unregister-soundfont"
+description = "Enables the unregister_soundfont command without any pre-configured scope."
+commands.allow = ["unregister_soundfont"]
+
+[[permission]]
+identifier = "deny-unregister-soundfont"
+description = "Denies the unregister_soundfont command without any pre-configured scope."
+commands.deny = ["unregister_soundfont"]

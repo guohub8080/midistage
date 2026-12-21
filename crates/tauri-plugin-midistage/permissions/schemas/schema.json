@@ -1,0 +1,762 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PermissionFile",
+  "description": "Permission file that can define a default permission, a set of permissions or a list of inlined permissions.",
+  "type": "object",
+  "properties": {
+    "default": {
+      "description": "The default permission set for the plugin",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DefaultPermission"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "set": {
+      "description": "A list of permissions sets defined",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PermissionSet"
+      }
+    },
+    "permission": {
+      "description": "A list of inlined permissions",
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Permission"
+      }
+    }
+  },
+  "definitions": {
+    "DefaultPermission": {
+      "description": "The default permission set of the plugin.\n\nWorks similarly to a permission with the \"default\" identifier.",
+      "type": "object",
+      "required": [
+        "permissions"
+      ],
+      "properties": {
+        "version": {
+          "description": "The version of the permission.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1.0
+        },
+        "description": {
+          "description": "Human-readable description of what the permission does. Tauri convention is to use `<h4>` headings in markdown content for Tauri documentation generation purposes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "description": "All permissions this set contains.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "PermissionSet": {
+      "description": "A set of direct permissions grouped together under a new name.",
+      "type": "object",
+      "required": [
+        "description",
+        "identifier",
+        "permissions"
+      ],
+      "properties": {
+        "identifier": {
+          "description": "A unique identifier for the permission.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Human-readable description of what the permission does.",
+          "type": "string"
+        },
+        "permissions": {
+          "description": "All permissions this set contains.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PermissionKind"
+          }
+        }
+      }
+    },
+    "Permission": {
+      "description": "Descriptions of explicit privileges of commands.\n\nIt can enable commands to be accessible in the frontend of the application.\n\nIf the scope is defined it can be used to fine grain control the access of individual or multiple commands.",
+      "type": "object",
+      "required": [
+        "identifier"
+      ],
+      "properties": {
+        "version": {
+          "description": "The version of the permission.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1.0
+        },
+        "identifier": {
+          "description": "A unique identifier for the permission.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Human-readable description of what the permission does. Tauri internal convention is to use `<h4>` headings in markdown content for Tauri documentation generation purposes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commands": {
+          "description": "Allowed or denied commands when using this permission.",
+          "default": {
+            "allow": [],
+            "deny": []
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/Commands"
+            }
+          ]
+        },
+        "scope": {
+          "description": "Allowed or denied scoped when using this permission.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Scopes"
+            }
+          ]
+        },
+        "platforms": {
+          "description": "Target platforms this permission applies. By default all platforms are affected by this permission.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Target"
+          }
+        }
+      }
+    },
+    "Commands": {
+      "description": "Allowed and denied commands inside a permission.\n\nIf two commands clash inside of `allow` and `deny`, it should be denied by default.",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Allowed command.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "description": "Denied command, which takes priority.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Scopes": {
+      "description": "An argument for fine grained behavior control of Tauri commands.\n\nIt can be of any serde serializable type and is used to allow or prevent certain actions inside a Tauri command. The configured scope is passed to the command and will be enforced by the command implementation.\n\n## Example\n\n```json { \"allow\": [{ \"path\": \"$HOME/**\" }], \"deny\": [{ \"path\": \"$HOME/secret.txt\" }] } ```",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Data that defines what is allowed by the scope.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        },
+        "deny": {
+          "description": "Data that defines what is denied by the scope. This should be prioritized by validation logic.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        }
+      }
+    },
+    "Value": {
+      "description": "All supported ACL values.",
+      "anyOf": [
+        {
+          "description": "Represents a null JSON value.",
+          "type": "null"
+        },
+        {
+          "description": "Represents a [`bool`].",
+          "type": "boolean"
+        },
+        {
+          "description": "Represents a valid ACL [`Number`].",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Number"
+            }
+          ]
+        },
+        {
+          "description": "Represents a [`String`].",
+          "type": "string"
+        },
+        {
+          "description": "Represents a list of other [`Value`]s.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        },
+        {
+          "description": "Represents a map of [`String`] keys to [`Value`]s.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/Value"
+          }
+        }
+      ]
+    },
+    "Number": {
+      "description": "A valid ACL number.",
+      "anyOf": [
+        {
+          "description": "Represents an [`i64`].",
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "description": "Represents a [`f64`].",
+          "type": "number",
+          "format": "double"
+        }
+      ]
+    },
+    "Target": {
+      "description": "Platform target.",
+      "oneOf": [
+        {
+          "description": "MacOS.",
+          "type": "string",
+          "enum": [
+            "macOS"
+          ]
+        },
+        {
+          "description": "Windows.",
+          "type": "string",
+          "enum": [
+            "windows"
+          ]
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "enum": [
+            "linux"
+          ]
+        },
+        {
+          "description": "Android.",
+          "type": "string",
+          "enum": [
+            "android"
+          ]
+        },
+        {
+          "description": "iOS.",
+          "type": "string",
+          "enum": [
+            "iOS"
+          ]
+        }
+      ]
+    },
+    "PermissionKind": {
+      "type": "string",
+      "oneOf": [
+        {
+          "description": "Enables the clear_soundfont command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-soundfont",
+          "markdownDescription": "Enables the clear_soundfont command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_soundfont command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-soundfont",
+          "markdownDescription": "Denies the clear_soundfont command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_playhead command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-playhead",
+          "markdownDescription": "Enables the get_playhead command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_playhead command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-playhead",
+          "markdownDescription": "Denies the get_playhead command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_slot_stats command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-slot-stats",
+          "markdownDescription": "Enables the get_slot_stats command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_slot_stats command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-slot-stats",
+          "markdownDescription": "Denies the get_slot_stats command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the has_soundfont command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-has-soundfont",
+          "markdownDescription": "Enables the has_soundfont command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the has_soundfont command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-has-soundfont",
+          "markdownDescription": "Denies the has_soundfont command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the init_audio command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-init-audio",
+          "markdownDescription": "Enables the init_audio command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the init_audio command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-init-audio",
+          "markdownDescription": "Denies the init_audio command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the init_midi command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-init-midi",
+          "markdownDescription": "Enables the init_midi command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the init_midi command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-init-midi",
+          "markdownDescription": "Denies the init_midi command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_midi_ports command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-midi-ports",
+          "markdownDescription": "Enables the list_midi_ports command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_midi_ports command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-midi-ports",
+          "markdownDescription": "Denies the list_midi_ports command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_soundfonts command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-soundfonts",
+          "markdownDescription": "Enables the list_soundfonts command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_soundfonts command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-soundfonts",
+          "markdownDescription": "Denies the list_soundfonts command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_midi command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-midi",
+          "markdownDescription": "Enables the load_midi command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_midi command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-midi",
+          "markdownDescription": "Denies the load_midi command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_sample_pcm_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-sample-pcm-slot",
+          "markdownDescription": "Enables the load_sample_pcm_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_sample_pcm_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-sample-pcm-slot",
+          "markdownDescription": "Denies the load_sample_pcm_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_sample_wav_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-sample-wav-file",
+          "markdownDescription": "Enables the load_sample_wav_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_sample_wav_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-sample-wav-file",
+          "markdownDescription": "Denies the load_sample_wav_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_sample_wav_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-sample-wav-slot",
+          "markdownDescription": "Enables the load_sample_wav_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_sample_wav_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-sample-wav-slot",
+          "markdownDescription": "Denies the load_sample_wav_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_score command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-score",
+          "markdownDescription": "Enables the load_score command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_score command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-score",
+          "markdownDescription": "Denies the load_score command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_soundfont_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-soundfont-bytes",
+          "markdownDescription": "Enables the load_soundfont_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_soundfont_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-soundfont-bytes",
+          "markdownDescription": "Denies the load_soundfont_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_soundfont_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-soundfont-file",
+          "markdownDescription": "Enables the load_soundfont_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_soundfont_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-soundfont-file",
+          "markdownDescription": "Denies the load_soundfont_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_soundfont_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-soundfont-slot",
+          "markdownDescription": "Enables the load_soundfont_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_soundfont_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-soundfont-slot",
+          "markdownDescription": "Denies the load_soundfont_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pause command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pause",
+          "markdownDescription": "Enables the pause command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pause command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pause",
+          "markdownDescription": "Denies the pause command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the play command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-play",
+          "markdownDescription": "Enables the play command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the play command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-play",
+          "markdownDescription": "Denies the play command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_sample_pcm command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-sample-pcm",
+          "markdownDescription": "Enables the register_sample_pcm command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_sample_pcm command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-sample-pcm",
+          "markdownDescription": "Denies the register_sample_pcm command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_sample_wav command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-sample-wav",
+          "markdownDescription": "Enables the register_sample_wav command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_sample_wav command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-sample-wav",
+          "markdownDescription": "Denies the register_sample_wav command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_soundfont_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-soundfont-bytes",
+          "markdownDescription": "Enables the register_soundfont_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_soundfont_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-soundfont-bytes",
+          "markdownDescription": "Denies the register_soundfont_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_soundfont_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-register-soundfont-file",
+          "markdownDescription": "Enables the register_soundfont_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_soundfont_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-register-soundfont-file",
+          "markdownDescription": "Denies the register_soundfont_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the seek_bar_beat command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-seek-bar-beat",
+          "markdownDescription": "Enables the seek_bar_beat command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the seek_bar_beat command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-seek-bar-beat",
+          "markdownDescription": "Denies the seek_bar_beat command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the seek_seconds command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-seek-seconds",
+          "markdownDescription": "Enables the seek_seconds command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the seek_seconds command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-seek-seconds",
+          "markdownDescription": "Denies the seek_seconds command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the seek_tick command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-seek-tick",
+          "markdownDescription": "Enables the seek_tick command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the seek_tick command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-seek-tick",
+          "markdownDescription": "Denies the seek_tick command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the select_midi_port command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-select-midi-port",
+          "markdownDescription": "Enables the select_midi_port command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the select_midi_port command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-select-midi-port",
+          "markdownDescription": "Denies the select_midi_port command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_loop_range command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-loop-range",
+          "markdownDescription": "Enables the set_loop_range command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_loop_range command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-loop-range",
+          "markdownDescription": "Denies the set_loop_range command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_metronome command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-metronome",
+          "markdownDescription": "Enables the set_metronome command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_metronome command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-metronome",
+          "markdownDescription": "Denies the set_metronome command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_slot_budget command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-slot-budget",
+          "markdownDescription": "Enables the set_slot_budget command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_slot_budget command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-slot-budget",
+          "markdownDescription": "Denies the set_slot_budget command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_speed_ratio command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-speed-ratio",
+          "markdownDescription": "Enables the set_speed_ratio command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_speed_ratio command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-speed-ratio",
+          "markdownDescription": "Denies the set_speed_ratio command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_track_mute command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-track-mute",
+          "markdownDescription": "Enables the set_track_mute command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_track_mute command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-track-mute",
+          "markdownDescription": "Denies the set_track_mute command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_track_solo command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-track-solo",
+          "markdownDescription": "Enables the set_track_solo command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_track_solo command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-track-solo",
+          "markdownDescription": "Denies the set_track_solo command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_transpose command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-transpose",
+          "markdownDescription": "Enables the set_transpose command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_transpose command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-transpose",
+          "markdownDescription": "Denies the set_transpose command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop",
+          "markdownDescription": "Enables the stop command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop",
+          "markdownDescription": "Denies the stop command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the switch_output_device command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-switch-output-device",
+          "markdownDescription": "Enables the switch_output_device command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the switch_output_device command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-switch-output-device",
+          "markdownDescription": "Denies the switch_output_device command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the unload_sample_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-unload-sample-slot",
+          "markdownDescription": "Enables the unload_sample_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the unload_sample_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-unload-sample-slot",
+          "markdownDescription": "Denies the unload_sample_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the unload_soundfont_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-unload-soundfont-slot",
+          "markdownDescription": "Enables the unload_soundfont_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the unload_soundfont_slot command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-unload-soundfont-slot",
+          "markdownDescription": "Denies the unload_soundfont_slot command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the unregister_soundfont command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-unregister-soundfont",
+          "markdownDescription": "Enables the unregister_soundfont command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the unregister_soundfont command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-unregister-soundfont",
+          "markdownDescription": "Denies the unregister_soundfont command without any pre-configured scope."
+        },
+        {
+          "description": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`",
+          "type": "string",
+          "const": "default",
+          "markdownDescription": "Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sampler playback\n#### This default permission set includes:\n\n- `allow-init-audio`\n- `allow-switch-output-device`\n- `allow-init-midi`\n- `allow-list-midi-ports`\n- `allow-select-midi-port`\n- `allow-load-midi`\n- `allow-load-score`\n- `allow-load-soundfont-bytes`\n- `allow-load-soundfont-file`\n- `allow-clear-soundfont`\n- `allow-load-soundfont-slot`\n- `allow-unload-soundfont-slot`\n- `allow-load-sample-wav-slot`\n- `allow-load-sample-wav-file`\n- `allow-load-sample-pcm-slot`\n- `allow-unload-sample-slot`\n- `allow-set-slot-budget`\n- `allow-get-slot-stats`\n- `allow-register-soundfont-bytes`\n- `allow-register-soundfont-file`\n- `allow-register-sample-wav`\n- `allow-register-sample-pcm`\n- `allow-has-soundfont`\n- `allow-unregister-soundfont`\n- `allow-list-soundfonts`\n- `allow-play`\n- `allow-pause`\n- `allow-stop`\n- `allow-seek-tick`\n- `allow-seek-seconds`\n- `allow-seek-bar-beat`\n- `allow-set-speed-ratio`\n- `allow-set-transpose`\n- `allow-set-loop-range`\n- `allow-set-track-mute`\n- `allow-set-track-solo`\n- `allow-set-metronome`\n- `allow-get-playhead`"
+        }
+      ]
+    }
+  }
+}

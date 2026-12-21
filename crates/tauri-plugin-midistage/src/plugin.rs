@@ -5,11 +5,16 @@ use midistage_core::{
     LoadSummary, PlaybackScore, PlayheadSnapshot, RegisteredSoundFontInfo, SampleZoneConfig,
     SlotMemoryStats,
 };
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use tauri::ipc::{InvokeBody, Request};
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{Manager, Runtime, State};
 
 use crate::error::{NativeAudioStatus, NativeError, NativeMidiPortInfo, NativeMidiStatus};
 use crate::native_audio::NativeMidiStage;
+
+const META_HEADER: &str = "x-midistage-meta";
 
 pub struct PluginState {
     runtime: Mutex<Option<NativeMidiStage>>,
@@ -22,7 +27,10 @@ impl PluginState {
         }
     }
 
-    fn ensure_started(&self, preferred_device: Option<String>) -> Result<NativeAudioStatus, NativeError> {
+    fn ensure_started(
+        &self,
+        preferred_device: Option<String>,
+    ) -> Result<NativeAudioStatus, NativeError> {
         let mut guard = self
             .runtime
             .lock()
@@ -44,10 +52,216 @@ impl PluginState {
             .runtime
             .lock()
             .map_err(|_| NativeError::Audio("plugin state lock poisoned".to_owned()))?;
-        let stage = guard
-            .as_ref()
-            .ok_or_else(|| NativeError::Audio("midistage audio not initialized; call init_audio first".to_owned()))?;
+        let stage = guard.as_ref().ok_or_else(|| {
+            NativeError::Audio("midistage audio not initialized; call init_audio first".to_owned())
+        })?;
         f(stage)
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes RFC 3986 percent-encoded UTF-8 strings (produced by JS `encodeURIComponent`)
+/// so arbitrary Unicode SoundFont IDs and sample configs travel safely in ASCII HTTP IPC headers.
+fn percent_decode_utf8(input: &str) -> Result<String, NativeError> {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            if i + 2 >= raw.len() {
+                return Err(NativeError::Audio(
+                    "malformed percent-encoding in x-midistage-meta header".to_owned(),
+                ));
+            }
+            let hi = hex_nibble(raw[i + 1]).ok_or_else(|| {
+                NativeError::Audio("invalid hex escape in x-midistage-meta header".to_owned())
+            })?;
+            let lo = hex_nibble(raw[i + 2]).ok_or_else(|| {
+                NativeError::Audio("invalid hex escape in x-midistage-meta header".to_owned())
+            })?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|err| NativeError::Audio(format!("invalid UTF-8 in x-midistage-meta: {err}")))
+}
+
+fn decode_header_meta<T: DeserializeOwned>(request: &Request<'_>) -> Result<T, NativeError> {
+    let raw = request
+        .headers()
+        .get(META_HEADER)
+        .ok_or_else(|| NativeError::Audio(format!("missing {META_HEADER} header for binary IPC")))?
+        .to_str()
+        .map_err(|err| NativeError::Audio(format!("invalid ASCII in {META_HEADER}: {err}")))?;
+    let json = percent_decode_utf8(raw)?;
+    serde_json::from_str(&json)
+        .map_err(|err| NativeError::Audio(format!("invalid JSON in {META_HEADER}: {err}")))
+}
+
+fn decode_pcm_i16_le(bytes: &[u8]) -> Result<Vec<i16>, NativeError> {
+    if bytes.len() % 2 != 0 {
+        return Err(NativeError::Audio(format!(
+            "raw PCM i16 payload must have even byte length, got {}",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonBytesPayload {
+    bytes: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlotMeta {
+    bank: u16,
+    program: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonSlotBytesPayload {
+    bank: u16,
+    program: u8,
+    bytes: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SampleSlotMeta {
+    bank: u16,
+    program: u8,
+    #[serde(default)]
+    config: Option<SampleZoneConfig>,
+    #[serde(default)]
+    should_replace_slot: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonSampleWavSlotPayload {
+    bank: u16,
+    program: u8,
+    bytes: Vec<u8>,
+    #[serde(default)]
+    config: Option<SampleZoneConfig>,
+    #[serde(default)]
+    should_replace_slot: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SamplePcmSlotMeta {
+    bank: u16,
+    program: u8,
+    channels: u16,
+    sample_rate: u32,
+    #[serde(default)]
+    config: Option<SampleZoneConfig>,
+    #[serde(default)]
+    should_replace_slot: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonSamplePcmSlotPayload {
+    bank: u16,
+    program: u8,
+    pcm_i16: Vec<i16>,
+    channels: u16,
+    sample_rate: u32,
+    #[serde(default)]
+    config: Option<SampleZoneConfig>,
+    #[serde(default)]
+    should_replace_slot: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NamedIdMeta {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonNamedBytesPayload {
+    id: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NamedSampleWavMeta {
+    id: String,
+    #[serde(default)]
+    config: Option<SampleZoneConfig>,
+    #[serde(default)]
+    should_replace: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonNamedSampleWavPayload {
+    id: String,
+    bytes: Vec<u8>,
+    #[serde(default)]
+    config: Option<SampleZoneConfig>,
+    #[serde(default)]
+    should_replace: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NamedSamplePcmMeta {
+    id: String,
+    channels: u16,
+    sample_rate: u32,
+    #[serde(default)]
+    config: Option<SampleZoneConfig>,
+    #[serde(default)]
+    should_replace: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonNamedSamplePcmPayload {
+    id: String,
+    pcm_i16: Vec<i16>,
+    channels: u16,
+    sample_rate: u32,
+    #[serde(default)]
+    config: Option<SampleZoneConfig>,
+    #[serde(default)]
+    should_replace: Option<bool>,
+}
+
+fn extract_raw_or_json_bytes(request: &Request<'_>) -> Result<Vec<u8>, NativeError> {
+    match request.body() {
+        InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        InvokeBody::Json(value) => {
+            let parsed: JsonBytesPayload = serde_json::from_value(value.clone())
+                .map_err(|err| NativeError::Audio(format!("invalid JSON bytes payload: {err}")))?;
+            Ok(parsed.bytes)
+        }
     }
 }
 
@@ -87,7 +301,11 @@ fn select_midi_port(
 }
 
 #[tauri::command]
-fn load_midi(state: State<'_, PluginState>, bytes: Vec<u8>) -> Result<LoadSummary, NativeError> {
+fn load_midi(
+    state: State<'_, PluginState>,
+    request: Request<'_>,
+) -> Result<LoadSummary, NativeError> {
+    let bytes = extract_raw_or_json_bytes(&request)?;
     state.with_stage(|stage| stage.load_midi(bytes))
 }
 
@@ -102,8 +320,9 @@ fn load_score(
 #[tauri::command]
 fn load_soundfont_bytes(
     state: State<'_, PluginState>,
-    bytes: Vec<u8>,
+    request: Request<'_>,
 ) -> Result<usize, NativeError> {
+    let bytes = extract_raw_or_json_bytes(&request)?;
     state.with_stage(|stage| stage.load_soundfont_bytes(bytes))
 }
 
@@ -124,10 +343,21 @@ fn clear_soundfont(state: State<'_, PluginState>) -> Result<(), NativeError> {
 #[tauri::command]
 fn load_soundfont_slot(
     state: State<'_, PluginState>,
-    bank: u16,
-    program: u8,
-    bytes: Vec<u8>,
+    request: Request<'_>,
 ) -> Result<(), NativeError> {
+    let (bank, program, bytes) = match request.body() {
+        InvokeBody::Raw(raw) => {
+            let meta: SlotMeta = decode_header_meta(&request)?;
+            (meta.bank, meta.program, raw.clone())
+        }
+        InvokeBody::Json(value) => {
+            let parsed: JsonSlotBytesPayload =
+                serde_json::from_value(value.clone()).map_err(|err| {
+                    NativeError::Audio(format!("invalid load_soundfont_slot JSON: {err}"))
+                })?;
+            (parsed.bank, parsed.program, parsed.bytes)
+        }
+    };
     state.with_stage(|stage| stage.load_soundfont_slot(bank, program, bytes))
 }
 
@@ -143,12 +373,33 @@ fn unload_soundfont_slot(
 #[tauri::command]
 fn load_sample_wav_slot(
     state: State<'_, PluginState>,
-    bank: u16,
-    program: u8,
-    bytes: Vec<u8>,
-    config: Option<SampleZoneConfig>,
-    should_replace_slot: Option<bool>,
+    request: Request<'_>,
 ) -> Result<(), NativeError> {
+    let (bank, program, bytes, config, should_replace_slot) = match request.body() {
+        InvokeBody::Raw(raw) => {
+            let meta: SampleSlotMeta = decode_header_meta(&request)?;
+            (
+                meta.bank,
+                meta.program,
+                raw.clone(),
+                meta.config,
+                meta.should_replace_slot,
+            )
+        }
+        InvokeBody::Json(value) => {
+            let parsed: JsonSampleWavSlotPayload = serde_json::from_value(value.clone())
+                .map_err(|err| {
+                    NativeError::Audio(format!("invalid load_sample_wav_slot JSON: {err}"))
+                })?;
+            (
+                parsed.bank,
+                parsed.program,
+                parsed.bytes,
+                parsed.config,
+                parsed.should_replace_slot,
+            )
+        }
+    };
     state.with_stage(|stage| {
         stage.load_sample_wav_slot(
             bank,
@@ -181,18 +432,42 @@ fn load_sample_wav_file(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn load_sample_pcm_slot(
     state: State<'_, PluginState>,
-    bank: u16,
-    program: u8,
-    pcm_i16: Vec<i16>,
-    channels: u16,
-    sample_rate: u32,
-    config: Option<SampleZoneConfig>,
-    should_replace_slot: Option<bool>,
+    request: Request<'_>,
 ) -> Result<(), NativeError> {
+    let (bank, program, pcm_i16, channels, sample_rate, config, should_replace_slot) =
+        match request.body() {
+            InvokeBody::Raw(raw) => {
+                let meta: SamplePcmSlotMeta = decode_header_meta(&request)?;
+                let pcm = decode_pcm_i16_le(raw)?;
+                (
+                    meta.bank,
+                    meta.program,
+                    pcm,
+                    meta.channels,
+                    meta.sample_rate,
+                    meta.config,
+                    meta.should_replace_slot,
+                )
+            }
+            InvokeBody::Json(value) => {
+                let parsed: JsonSamplePcmSlotPayload = serde_json::from_value(value.clone())
+                    .map_err(|err| {
+                        NativeError::Audio(format!("invalid load_sample_pcm_slot JSON: {err}"))
+                    })?;
+                (
+                    parsed.bank,
+                    parsed.program,
+                    parsed.pcm_i16,
+                    parsed.channels,
+                    parsed.sample_rate,
+                    parsed.config,
+                    parsed.should_replace_slot,
+                )
+            }
+        };
     state.with_stage(|stage| {
         stage.load_sample_pcm_slot(
             bank,
@@ -232,9 +507,21 @@ fn get_slot_stats(state: State<'_, PluginState>) -> Result<SlotMemoryStats, Nati
 #[tauri::command]
 fn register_soundfont_bytes(
     state: State<'_, PluginState>,
-    id: String,
-    bytes: Vec<u8>,
+    request: Request<'_>,
 ) -> Result<RegisteredSoundFontInfo, NativeError> {
+    let (id, bytes) = match request.body() {
+        InvokeBody::Raw(raw) => {
+            let meta: NamedIdMeta = decode_header_meta(&request)?;
+            (meta.id, raw.clone())
+        }
+        InvokeBody::Json(value) => {
+            let parsed: JsonNamedBytesPayload =
+                serde_json::from_value(value.clone()).map_err(|err| {
+                    NativeError::Audio(format!("invalid register_soundfont_bytes JSON: {err}"))
+                })?;
+            (parsed.id, parsed.bytes)
+        }
+    };
     state.with_stage(|stage| stage.register_soundfont_bytes(id, bytes))
 }
 
@@ -251,11 +538,21 @@ fn register_soundfont_file(
 #[tauri::command]
 fn register_sample_wav(
     state: State<'_, PluginState>,
-    id: String,
-    bytes: Vec<u8>,
-    config: Option<SampleZoneConfig>,
-    should_replace: Option<bool>,
+    request: Request<'_>,
 ) -> Result<RegisteredSoundFontInfo, NativeError> {
+    let (id, bytes, config, should_replace) = match request.body() {
+        InvokeBody::Raw(raw) => {
+            let meta: NamedSampleWavMeta = decode_header_meta(&request)?;
+            (meta.id, raw.clone(), meta.config, meta.should_replace)
+        }
+        InvokeBody::Json(value) => {
+            let parsed: JsonNamedSampleWavPayload = serde_json::from_value(value.clone())
+                .map_err(|err| {
+                    NativeError::Audio(format!("invalid register_sample_wav JSON: {err}"))
+                })?;
+            (parsed.id, parsed.bytes, parsed.config, parsed.should_replace)
+        }
+    };
     state.with_stage(|stage| {
         stage.register_sample_wav(
             id,
@@ -266,17 +563,39 @@ fn register_sample_wav(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn register_sample_pcm(
     state: State<'_, PluginState>,
-    id: String,
-    pcm_i16: Vec<i16>,
-    channels: u16,
-    sample_rate: u32,
-    config: Option<SampleZoneConfig>,
-    should_replace: Option<bool>,
+    request: Request<'_>,
 ) -> Result<RegisteredSoundFontInfo, NativeError> {
+    let (id, pcm_i16, channels, sample_rate, config, should_replace) = match request.body() {
+        InvokeBody::Raw(raw) => {
+            let meta: NamedSamplePcmMeta = decode_header_meta(&request)?;
+            let pcm = decode_pcm_i16_le(raw)?;
+            (
+                meta.id,
+                pcm,
+                meta.channels,
+                meta.sample_rate,
+                meta.config,
+                meta.should_replace,
+            )
+        }
+        InvokeBody::Json(value) => {
+            let parsed: JsonNamedSamplePcmPayload = serde_json::from_value(value.clone())
+                .map_err(|err| {
+                    NativeError::Audio(format!("invalid register_sample_pcm JSON: {err}"))
+                })?;
+            (
+                parsed.id,
+                parsed.pcm_i16,
+                parsed.channels,
+                parsed.sample_rate,
+                parsed.config,
+                parsed.should_replace,
+            )
+        }
+    };
     state.with_stage(|stage| {
         stage.register_sample_pcm(
             id,
@@ -438,4 +757,29 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             Ok(())
         })
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decodes_unicode_soundfont_meta_header_cleanly() {
+        let encoded = "%7B%22id%22%3A%22%E5%9B%BD%E4%B9%90%2F%E5%8F%A4%E7%AD%9D%22%7D";
+        let decoded = percent_decode_utf8(encoded).expect("valid percent encoding");
+        let meta: NamedIdMeta = serde_json::from_str(&decoded).expect("valid JSON");
+        assert_eq!(meta.id, "国乐/古筝");
+    }
+
+    #[test]
+    fn decodes_little_endian_pcm_i16_bytes_and_rejects_odd_length() {
+        let samples = [0_i16, 12345, -32768, 32767];
+        let mut raw = Vec::new();
+        for s in samples {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        let decoded = decode_pcm_i16_le(&raw).expect("valid i16 LE stream");
+        assert_eq!(decoded, samples);
+        assert!(decode_pcm_i16_le(&[0, 1, 2]).is_err());
+    }
 }

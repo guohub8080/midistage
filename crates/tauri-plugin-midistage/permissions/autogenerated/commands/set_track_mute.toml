@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-set-track-mute"
+description = "Enables the set_track_mute command without any pre-configured scope."
+commands.allow = ["set_track_mute"]
+
+[[permission]]
+identifier = "deny-set-track-mute"
+description = "Denies the set_track_mute command without any pre-configured scope."
+commands.deny = ["set_track_mute"]

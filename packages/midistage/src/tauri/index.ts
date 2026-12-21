@@ -1,5 +1,5 @@
-import { defaultTo } from "es-toolkit/compat"
-import { isNil, isNotNil } from "es-toolkit/predicate"
+import { defaultTo, has } from "es-toolkit/compat"
+import { isFunction, isNil, isNotNil } from "es-toolkit/predicate"
 
 import { isTauriRuntime, toErrorMessage } from "../runtime.js"
 import { NullSoundBankProvider } from "../soundbank.js"
@@ -25,12 +25,69 @@ import type {
   SoundBankProvider,
   SoundFontSlotTarget,
   SoundFontSource,
+  TauriInvokeFn,
+  TauriInvokeOptions,
   TrackMuteOptions,
   TrackSoloOptions,
 } from "../types.js"
 
-// eslint-disable-next-line max-params -- Tauri invoke(cmd, args) signature is fixed by @tauri-apps/api/core
-type TauriInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
+const META_HEADER = "x-midistage-meta"
+
+function encodeMetaHeader(meta: Record<string, unknown>): TauriInvokeOptions {
+  return {
+    headers: {
+      [META_HEADER]: encodeURIComponent(JSON.stringify(meta)),
+    },
+  }
+}
+
+function pcmToLittleEndianBytes(pcm: Int16Array | Float32Array): Uint8Array {
+  const out = new Uint8Array(pcm.length * 2)
+  const view = new DataView(out.buffer)
+  if (pcm instanceof Int16Array) {
+    for (let i = 0; i < pcm.length; i += 1) {
+      view.setInt16(i * 2, defaultTo(pcm[i], 0), true)
+    }
+    return out
+  }
+  for (let i = 0; i < pcm.length; i += 1) {
+    const raw = defaultTo(pcm[i], 0)
+    const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0
+    view.setInt16(i * 2, Math.round(clamped * 32767), true)
+  }
+  return out
+}
+
+function audioBufferToLittleEndianPcmBytes(buffer: AudioBuffer): {
+  bytes: Uint8Array
+  channels: number
+  sampleRate: number
+} {
+  const ch = Math.min(2, Math.max(1, buffer.numberOfChannels))
+  const left = buffer.getChannelData(0)
+  const right = ch > 1 ? buffer.getChannelData(1) : void 0
+  const out = new Uint8Array(buffer.length * ch * 2)
+  const view = new DataView(out.buffer)
+
+  for (let i = 0; i < buffer.length; i += 1) {
+    const lRaw = defaultTo(left[i], 0)
+    const lSafe = Number.isFinite(lRaw) ? Math.max(-1, Math.min(1, lRaw)) : 0
+    const lSample = Math.round(lSafe * 32767)
+    if (ch === 1) {
+      view.setInt16(i * 2, lSample, true)
+    } else {
+      const rRaw = isNotNil(right) ? defaultTo(right[i], 0) : lSafe
+      const rSafe = Number.isFinite(rRaw) ? Math.max(-1, Math.min(1, rRaw)) : 0
+      view.setInt16(i * 4, lSample, true)
+      view.setInt16(i * 4 + 2, Math.round(rSafe * 32767), true)
+    }
+  }
+  return {
+    bytes: out,
+    channels: ch,
+    sampleRate: Math.round(buffer.sampleRate),
+  }
+}
 
 interface NativeAudioStatus {
   isReady: boolean
@@ -53,23 +110,41 @@ export interface TauriPlayerOptions {
   soundFontLibrary?: SoundFontLibrary
   resolveAssetUrl?: (input: string | URL) => string
   playheadPollIntervalMs?: number
+  /** Optional custom Tauri 2 invoke bridge (e.g. passed into an isolated iframe by a host reader). */
+  tauriInvoke?: TauriInvokeFn
 }
 
-async function loadTauriInvoke(): Promise<TauriInvokeFn> {
+function resolveTauriInvoke(customInvoke?: TauriInvokeFn): TauriInvokeFn {
+  if (isFunction(customInvoke)) {
+    return customInvoke
+  }
   if (!isTauriRuntime()) {
     throw new Error("not running inside a Tauri 2 WebView runtime")
   }
-  const coreModule = (await import("@tauri-apps/api/core")) as { invoke: TauriInvokeFn }
-  return coreModule.invoke
+  const internals = Reflect.get(globalThis, "__TAURI_INTERNALS__") as unknown
+  if (isNotNil(internals) && has(internals, "invoke")) {
+    const nativeInvoke = Reflect.get(internals, "invoke") as unknown
+    if (isFunction(nativeInvoke)) {
+      /* eslint-disable max-params -- Tauri 2 invoke(cmd, args, options) signature is fixed by runtime */
+      return (<T>(
+        cmd: string,
+        args?: Record<string, unknown> | Uint8Array | ArrayBuffer,
+        options?: TauriInvokeOptions,
+      ) => (nativeInvoke as TauriInvokeFn).call(internals, cmd, args, options)) as TauriInvokeFn
+      /* eslint-enable max-params */
+    }
+  }
+  throw new Error("Tauri 2 __TAURI_INTERNALS__.invoke bridge is unavailable")
 }
 
 /**
  * Tauri 2 native plugin client (`midistage/tauri`).
- * Requires `tauri-plugin-midistage` registered in the host's `src-tauri` app.
+ * Directly calls Tauri 2's built-in `window.__TAURI_INTERNALS__.invoke` with raw binary IPC
+ * and zero `@tauri-apps/api` package dependency.
  */
 export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<PlayerClient> {
   const opts = defaultTo(options, {})
-  const invoke = await loadTauriInvoke()
+  const invoke = resolveTauriInvoke(opts.tauriInvoke)
 
   const audioStatus = await invoke<NativeAudioStatus>("plugin:midistage|init_audio", {
     preferredDevice: opts.preferredOutputDevice,
@@ -144,17 +219,15 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
   }
 
   const loadSoundFontFull = async (bytes: Uint8Array): Promise<void> => {
-    await invoke<number>("plugin:midistage|load_soundfont_bytes", {
-      bytes: Array.from(bytes),
-    })
+    await invoke<number>("plugin:midistage|load_soundfont_bytes", bytes)
   }
 
   const loadSoundFontSlot = async (slot: SoundFontSlotTarget): Promise<void> => {
-    await invoke<void>("plugin:midistage|load_soundfont_slot", {
-      bank: slot.bank,
-      program: slot.program,
-      bytes: Array.from(slot.bytes),
-    })
+    await invoke<void>(
+      "plugin:midistage|load_soundfont_slot",
+      slot.bytes,
+      encodeMetaHeader({ bank: slot.bank, program: slot.program }),
+    )
   }
 
   const loadSoundFont = async (source: SoundFontSource): Promise<RegisteredSoundFontInfo> => {
@@ -182,26 +255,18 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
 
     if (kind === "sample") {
       if (isNotNil(source.pcm)) {
-        const pcmArr: number[] = []
-        if (source.pcm instanceof Int16Array) {
-          for (let i = 0; i < source.pcm.length; i += 1) {
-            pcmArr.push(defaultTo(source.pcm[i], 0))
-          }
-        } else {
-          for (let i = 0; i < source.pcm.length; i += 1) {
-            const raw = defaultTo(source.pcm[i], 0)
-            const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0
-            pcmArr.push(Math.round(clamped * 32767))
-          }
-        }
-        return invoke<RegisteredSoundFontInfo>("plugin:midistage|register_sample_pcm", {
-          id,
-          pcmI16: pcmArr,
-          channels: defaultTo(source.channels, 1),
-          sampleRate: defaultTo(source.sampleRate, 48_000),
-          config: source.sampleConfig,
-          shouldReplace: defaultTo(source.shouldReplace, true),
-        })
+        const rawPcm = pcmToLittleEndianBytes(source.pcm)
+        return invoke<RegisteredSoundFontInfo>(
+          "plugin:midistage|register_sample_pcm",
+          rawPcm,
+          encodeMetaHeader({
+            id,
+            channels: defaultTo(source.channels, 1),
+            sampleRate: defaultTo(source.sampleRate, 48_000),
+            config: source.sampleConfig,
+            shouldReplace: defaultTo(source.shouldReplace, true),
+          }),
+        )
       }
       const bytes = await library.resolveBytes(source)
       const hasRiffHeader =
@@ -213,46 +278,42 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       const isWav =
         source.sampleFormat === "wav" ? true : isNil(source.sampleFormat) ? hasRiffHeader : false
       if (isWav) {
-        return invoke<RegisteredSoundFontInfo>("plugin:midistage|register_sample_wav", {
-          id,
-          bytes: Array.from(bytes),
-          config: source.sampleConfig,
-          shouldReplace: defaultTo(source.shouldReplace, true),
-        })
+        return invoke<RegisteredSoundFontInfo>(
+          "plugin:midistage|register_sample_wav",
+          bytes,
+          encodeMetaHeader({
+            id,
+            config: source.sampleConfig,
+            shouldReplace: defaultTo(source.shouldReplace, true),
+          }),
+        )
       }
       const ctx = new globalThis.AudioContext()
       try {
         const decoded = await ctx.decodeAudioData(bytes.slice().buffer)
-        const ch = Math.min(2, Math.max(1, decoded.numberOfChannels))
-        const left = decoded.getChannelData(0)
-        const right = ch > 1 ? decoded.getChannelData(1) : void 0
-        const pcmArr: number[] = []
-        for (let i = 0; i < decoded.length; i += 1) {
-          const l = defaultTo(left[i], 0)
-          pcmArr.push(Math.round((Number.isFinite(l) ? Math.max(-1, Math.min(1, l)) : 0) * 32767))
-          if (ch > 1) {
-            const r = isNotNil(right) ? defaultTo(right[i], 0) : l
-            pcmArr.push(Math.round((Number.isFinite(r) ? Math.max(-1, Math.min(1, r)) : 0) * 32767))
-          }
-        }
-        return await invoke<RegisteredSoundFontInfo>("plugin:midistage|register_sample_pcm", {
-          id,
-          pcmI16: pcmArr,
-          channels: ch,
-          sampleRate: Math.round(decoded.sampleRate),
-          config: source.sampleConfig,
-          shouldReplace: defaultTo(source.shouldReplace, true),
-        })
+        const encoded = audioBufferToLittleEndianPcmBytes(decoded)
+        return await invoke<RegisteredSoundFontInfo>(
+          "plugin:midistage|register_sample_pcm",
+          encoded.bytes,
+          encodeMetaHeader({
+            id,
+            channels: encoded.channels,
+            sampleRate: encoded.sampleRate,
+            config: source.sampleConfig,
+            shouldReplace: defaultTo(source.shouldReplace, true),
+          }),
+        )
       } finally {
         await ctx.close().catch(() => void 0)
       }
     }
 
     const sf2Bytes = await library.resolveBytes(source)
-    return invoke<RegisteredSoundFontInfo>("plugin:midistage|register_soundfont_bytes", {
-      id,
-      bytes: Array.from(sf2Bytes),
-    })
+    return invoke<RegisteredSoundFontInfo>(
+      "plugin:midistage|register_soundfont_bytes",
+      sf2Bytes,
+      encodeMetaHeader({ id }),
+    )
   }
 
   const hydrate = async (summary: LoadSummary): Promise<LoadSummary> => {
@@ -299,9 +360,7 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
       },
     }),
     loadMidi: async (bytes: Uint8Array) => {
-      const summary = await invoke<LoadSummary>("plugin:midistage|load_midi", {
-        bytes: Array.from(bytes),
-      })
+      const summary = await invoke<LoadSummary>("plugin:midistage|load_midi", bytes)
       return hydrate(summary)
     },
     loadScore: async (score: PlaybackScore) => {
@@ -347,64 +406,51 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     loadSampleZone: async (sampleOpts: SampleZoneLoadOptions) => {
       const shouldReplaceSlot = defaultTo(sampleOpts.shouldReplaceSlot, true)
       if (isNotNil(sampleOpts.wavBytes)) {
-        await invoke<void>("plugin:midistage|load_sample_wav_slot", {
-          bank: sampleOpts.bank,
-          program: sampleOpts.program,
-          bytes: Array.from(sampleOpts.wavBytes),
-          config: sampleOpts.config,
-          shouldReplaceSlot,
-        })
+        await invoke<void>(
+          "plugin:midistage|load_sample_wav_slot",
+          sampleOpts.wavBytes,
+          encodeMetaHeader({
+            bank: sampleOpts.bank,
+            program: sampleOpts.program,
+            config: sampleOpts.config,
+            shouldReplaceSlot,
+          }),
+        )
         return
       }
       if (isNotNil(sampleOpts.pcm)) {
-        const pcmArr: number[] = []
-        if (sampleOpts.pcm instanceof Int16Array) {
-          for (let i = 0; i < sampleOpts.pcm.length; i += 1) {
-            pcmArr.push(defaultTo(sampleOpts.pcm[i], 0))
-          }
-        } else {
-          for (let i = 0; i < sampleOpts.pcm.length; i += 1) {
-            const raw = defaultTo(sampleOpts.pcm[i], 0)
-            const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0
-            pcmArr.push(Math.round(clamped * 32767))
-          }
-        }
-        await invoke<void>("plugin:midistage|load_sample_pcm_slot", {
-          bank: sampleOpts.bank,
-          program: sampleOpts.program,
-          pcmI16: pcmArr,
-          channels: defaultTo(sampleOpts.channels, 1),
-          sampleRate: defaultTo(sampleOpts.sampleRate, 48_000),
-          config: sampleOpts.config,
-          shouldReplaceSlot,
-        })
+        const rawPcm = pcmToLittleEndianBytes(sampleOpts.pcm)
+        await invoke<void>(
+          "plugin:midistage|load_sample_pcm_slot",
+          rawPcm,
+          encodeMetaHeader({
+            bank: sampleOpts.bank,
+            program: sampleOpts.program,
+            channels: defaultTo(sampleOpts.channels, 1),
+            sampleRate: defaultTo(sampleOpts.sampleRate, 48_000),
+            config: sampleOpts.config,
+            shouldReplaceSlot,
+          }),
+        )
         return
       }
       if (isNotNil(sampleOpts.audioBytes)) {
         const ctx = new globalThis.AudioContext()
         try {
           const decoded = await ctx.decodeAudioData(sampleOpts.audioBytes.slice().buffer)
-          const ch = Math.min(2, Math.max(1, decoded.numberOfChannels))
-          const left = decoded.getChannelData(0)
-          const right = ch > 1 ? decoded.getChannelData(1) : void 0
-          const pcmArr: number[] = []
-          for (let i = 0; i < decoded.length; i += 1) {
-            const l = defaultTo(left[i], 0)
-            pcmArr.push(Math.round((Number.isFinite(l) ? Math.max(-1, Math.min(1, l)) : 0) * 32767))
-            if (ch > 1) {
-              const r = isNotNil(right) ? defaultTo(right[i], 0) : l
-              pcmArr.push(Math.round((Number.isFinite(r) ? Math.max(-1, Math.min(1, r)) : 0) * 32767))
-            }
-          }
-          await invoke<void>("plugin:midistage|load_sample_pcm_slot", {
-            bank: sampleOpts.bank,
-            program: sampleOpts.program,
-            pcmI16: pcmArr,
-            channels: ch,
-            sampleRate: Math.round(decoded.sampleRate),
-            config: sampleOpts.config,
-            shouldReplaceSlot,
-          })
+          const encoded = audioBufferToLittleEndianPcmBytes(decoded)
+          await invoke<void>(
+            "plugin:midistage|load_sample_pcm_slot",
+            encoded.bytes,
+            encodeMetaHeader({
+              bank: sampleOpts.bank,
+              program: sampleOpts.program,
+              channels: encoded.channels,
+              sampleRate: encoded.sampleRate,
+              config: sampleOpts.config,
+              shouldReplaceSlot,
+            }),
+          )
         } finally {
           await ctx.close().catch(() => void 0)
         }

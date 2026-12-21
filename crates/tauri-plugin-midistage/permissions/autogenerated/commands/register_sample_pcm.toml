@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-register-sample-pcm"
+description = "Enables the register_sample_pcm command without any pre-configured scope."
+commands.allow = ["register_sample_pcm"]
+
+[[permission]]
+identifier = "deny-register-sample-pcm"
+description = "Denies the register_sample_pcm command without any pre-configured scope."
+commands.deny = ["register_sample_pcm"]

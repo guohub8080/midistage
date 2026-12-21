@@ -29,11 +29,13 @@ if (fs.existsSync(wasmSrcPath)) {
   )
 }
 
-// 2. Enforce Pure Packaging contract on dist/web.js and dist/worklet.js.
+// 2. Enforce Pure Packaging contract across all bundles (zero @tauri-apps imports & zero SharedArrayBuffer).
+const indexBundlePath = path.join(distDir, "index.js")
 const webBundlePath = path.join(distDir, "web.js")
+const tauriBundlePath = path.join(distDir, "tauri.js")
 const workletBundlePath = path.join(distDir, "worklet.js")
 
-for (const bundlePath of [webBundlePath, workletBundlePath]) {
+for (const bundlePath of [indexBundlePath, webBundlePath, tauriBundlePath, workletBundlePath]) {
   if (!fs.existsSync(bundlePath)) {
     throw new Error(`missing expected bundle output: ${bundlePath}`)
   }

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-register-sample-wav"
+description = "Enables the register_sample_wav command without any pre-configured scope."
+commands.allow = ["register_sample_wav"]
+
+[[permission]]
+identifier = "deny-register-sample-wav"
+description = "Denies the register_sample_wav command without any pre-configured scope."
+commands.deny = ["register_sample_wav"]

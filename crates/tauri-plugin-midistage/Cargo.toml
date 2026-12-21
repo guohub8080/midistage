@@ -8,10 +8,14 @@ repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
 description = "Tauri 2 native plugin and standalone Rust cpal+midir runtime for midistage"
+links = "tauri-plugin-midistage"
 
 [features]
 default = ["tauri-plugin"]
 tauri-plugin = ["dep:tauri"]
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
 
 [dependencies]
 midistage-core = { path = "../midistage-core" }

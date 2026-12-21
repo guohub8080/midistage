@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-clear-soundfont"
+description = "Enables the clear_soundfont command without any pre-configured scope."
+commands.allow = ["clear_soundfont"]
+
+[[permission]]
+identifier = "deny-clear-soundfont"
+description = "Denies the clear_soundfont command without any pre-configured scope."
+commands.deny = ["clear_soundfont"]

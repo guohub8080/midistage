@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-register-soundfont-file"
+description = "Enables the register_soundfont_file command without any pre-configured scope."
+commands.allow = ["register_soundfont_file"]
+
+[[permission]]
+identifier = "deny-register-soundfont-file"
+description = "Denies the register_soundfont_file command without any pre-configured scope."
+commands.deny = ["register_soundfont_file"]
