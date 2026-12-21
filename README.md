@@ -4,7 +4,7 @@
 
 - **纯 Web 静态打包（`midistage/web`）**：单线程零 `wasm-bindgen` WASM `AudioWorklet` + Web MIDI，**100% 零 `@tauri-apps/*` 依赖、零 `SharedArrayBuffer` / `COOP-COEP` 门槛**，专为五线谱网页、简谱网页与练琴工具打造。
 - **Tauri 2 双端同构（`midistage` + `midistage/tauri`）**：通过 `has(globalThis, "__TAURI_INTERNALS__")` 探测运行时，优先原生 `cpal` + `midir`，异常自动降级到 Web 层；同进程静态链接至 Win / Mac / Linux / iOS / Android。
-- **SoundFont 零内置 + 分层供给**：引擎本体不含 `.sf2` 资产，支持用户整包拖入、按 `requiredPrograms` 懒加载裁剪切片热插拔与 0 KB 基础波形首响兜底。
+- **SoundFont 零内置 + 分层供给 + 纯采样器**：引擎本体不含 `.sf2` 资产，支持用户整包拖入、按 `requiredPrograms` 懒加载裁剪切片热插拔、直接挂载自定义 `.wav`/`.mp3`/PCM 多音区采样器（单采样变调弹旋律或自定义鼓组），以及 0 KB 基础波形首响兜底。
 - **双生态分发**：JS/TS 端支持 npm / GitHub 预构建安装（消费方免装 Rust）；Rust 端根 Cargo Workspace 支持 crates.io 与 GitHub `git` 依赖直接引用 `midistage-core` / `tauri-plugin-midistage`。
 
 ## 仓库模块

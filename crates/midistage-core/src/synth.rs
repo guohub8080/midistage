@@ -6,6 +6,7 @@ use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
 use crate::error::MidistageError;
 use crate::model::{MetronomeAccent, DRUM_CHANNEL, MIDI_CHANNEL_COUNT};
+use crate::sampler::{SampleZone, SamplerInstrument};
 
 const FALLBACK_MAX_VOICES: usize = 64;
 const METRONOME_MAX_VOICES: usize = 8;
@@ -419,6 +420,7 @@ enum VoiceTarget {
     Fallback,
     FullBank,
     Slot(u64),
+    SampleSlot(u64),
 }
 
 struct InstrumentSlot {
@@ -428,11 +430,19 @@ struct InstrumentSlot {
     synth: Synthesizer,
 }
 
+struct SampleInstrumentSlot {
+    id: u64,
+    bank: u16,
+    program: u8,
+    instrument: SamplerInstrument,
+}
+
 pub struct SlottedSynthRouter {
     sample_rate: u32,
     fallback: FallbackSynth,
     full_bank: Option<Synthesizer>,
     slots: Vec<InstrumentSlot>,
+    sample_slots: Vec<SampleInstrumentSlot>,
     next_slot_id: u64,
     channel_bank: [u16; MIDI_CHANNEL_COUNT],
     channel_program: [u8; MIDI_CHANNEL_COUNT],
@@ -451,6 +461,7 @@ impl SlottedSynthRouter {
             fallback: FallbackSynth::new(sample_rate),
             full_bank: None,
             slots: Vec::new(),
+            sample_slots: Vec::new(),
             next_slot_id: 1,
             channel_bank: [0; MIDI_CHANNEL_COUNT],
             channel_program: [0; MIDI_CHANNEL_COUNT],
@@ -530,6 +541,51 @@ impl SlottedSynthRouter {
         self.slots.retain(|s| !(s.bank == bank && s.program == program));
     }
 
+    /// Mounts (replaces) a custom multi-zone Sampler instrument on `(bank, program)` without interrupting other slots.
+    pub fn mount_sample_slot(&mut self, bank: u16, program: u8, zones: Vec<SampleZone>) {
+        let slot_id = self.next_slot_id;
+        self.next_slot_id = self.next_slot_id.saturating_add(1);
+        let instrument = SamplerInstrument::new(self.sample_rate, zones);
+
+        if let Some(existing) = self
+            .sample_slots
+            .iter_mut()
+            .find(|s| s.bank == bank && s.program == program)
+        {
+            existing.id = slot_id;
+            existing.instrument = instrument;
+        } else {
+            self.sample_slots.push(SampleInstrumentSlot {
+                id: slot_id,
+                bank,
+                program,
+                instrument,
+            });
+        }
+    }
+
+    /// Appends a key/velocity sample zone onto `(bank, program)` (creating the slot if absent).
+    pub fn add_sample_zone(&mut self, bank: u16, program: u8, zone: SampleZone) {
+        if let Some(existing) = self
+            .sample_slots
+            .iter_mut()
+            .find(|s| s.bank == bank && s.program == program)
+        {
+            existing.instrument.add_zone(zone);
+            return;
+        }
+        self.mount_sample_slot(bank, program, vec![zone]);
+    }
+
+    pub fn unmount_sample_slot(&mut self, bank: u16, program: u8) {
+        self.sample_slots
+            .retain(|s| !(s.bank == bank && s.program == program));
+    }
+
+    pub fn loaded_sample_slot_count(&self) -> usize {
+        self.sample_slots.len()
+    }
+
     pub fn loaded_slot_count(&self) -> usize {
         self.slots.len()
     }
@@ -565,6 +621,18 @@ impl SynthBackend for SlottedSynthRouter {
             self.note_off(channel, key);
         }
 
+        // Priority 1: Custom Sampler slot bound to (bank, program).
+        if let Some(sample_slot) = self
+            .sample_slots
+            .iter_mut()
+            .find(|s| s.bank == bank && s.program == program)
+        {
+            sample_slot.instrument.note_on(channel, key, velocity);
+            self.active_targets[ch][k] = VoiceTarget::SampleSlot(sample_slot.id);
+            return;
+        }
+
+        // Priority 2: Single-instrument SoundFont slot bound to (bank, program).
         if let Some(slot) = self
             .slots
             .iter_mut()
@@ -611,6 +679,11 @@ impl SynthBackend for SlottedSynthRouter {
                     slot.synth.process_midi_message(ch as i32, 0x80, k as i32, 0);
                 }
             }
+            VoiceTarget::SampleSlot(slot_id) => {
+                if let Some(slot) = self.sample_slots.iter_mut().find(|s| s.id == slot_id) {
+                    slot.instrument.note_off(channel, key);
+                }
+            }
         }
     }
 
@@ -623,10 +696,13 @@ impl SynthBackend for SlottedSynthRouter {
         if let Some(full) = self.full_bank.as_mut() {
             full.process_midi_message(ch, 0xB0, cc, val);
         }
-        // Broadcast non-bank CCs to mounted single-instrument slots so Volume/Pan/Sustain/Mod stay synced.
+        // Broadcast non-bank CCs to mounted single-instrument slots and sampler slots.
         if controller != 0 && controller != 32 {
             for slot in &mut self.slots {
                 slot.synth.process_midi_message(ch, 0xB0, cc, val);
+            }
+            for sample_slot in &mut self.sample_slots {
+                sample_slot.instrument.control_change(channel, controller, value);
             }
         }
     }
@@ -656,6 +732,9 @@ impl SynthBackend for SlottedSynthRouter {
         for slot in &mut self.slots {
             slot.synth.process_midi_message(ch, 0xE0, lsb, msb);
         }
+        for sample_slot in &mut self.sample_slots {
+            sample_slot.instrument.pitch_bend(channel, value_14bit);
+        }
     }
 
     fn all_notes_off(&mut self, immediate: bool) {
@@ -666,6 +745,9 @@ impl SynthBackend for SlottedSynthRouter {
         }
         for slot in &mut self.slots {
             slot.synth.note_off_all(immediate);
+        }
+        for sample_slot in &mut self.sample_slots {
+            sample_slot.instrument.all_notes_off(immediate);
         }
     }
 
@@ -682,6 +764,12 @@ impl SynthBackend for SlottedSynthRouter {
         right[..frames].fill(0.0);
 
         self.fallback.render_add(&mut left[..frames], &mut right[..frames]);
+
+        for sample_slot in &mut self.sample_slots {
+            sample_slot
+                .instrument
+                .render_add(&mut left[..frames], &mut right[..frames]);
+        }
 
         let needs_scratch = self.full_bank.is_some() || !self.slots.is_empty();
         if needs_scratch {
@@ -717,6 +805,9 @@ impl SynthBackend for SlottedSynthRouter {
 
     fn active_voice_count(&self) -> usize {
         let mut count = self.fallback.active_voice_count();
+        for sample_slot in &self.sample_slots {
+            count += sample_slot.instrument.active_voice_count();
+        }
         for ch_targets in &self.active_targets {
             for &target in ch_targets {
                 if matches!(target, VoiceTarget::FullBank | VoiceTarget::Slot(_)) {

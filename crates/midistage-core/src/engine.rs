@@ -6,6 +6,7 @@ use crate::model::{
     LoadSummary, MetronomeBeat, PlaybackScore, PlayheadSnapshot, RawMidiPacket, TimelineEvent,
     TimelineEventKind, TrackSummary, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
 };
+use crate::sampler::{SampleZone, SampleZoneConfig};
 use crate::synth::{SlottedSynthRouter, SynthBackend};
 use crate::tempo::TempoMap;
 
@@ -139,6 +140,55 @@ impl MidiStageEngine {
 
     pub fn unload_soundfont_slot(&mut self, bank: u16, program: u8) {
         self.synth.unmount_slot(bank, program);
+    }
+
+    pub fn load_sample_slot(&mut self, bank: u16, program: u8, zones: Vec<SampleZone>) {
+        self.synth.mount_sample_slot(bank, program, zones);
+    }
+
+    pub fn add_sample_zone(&mut self, bank: u16, program: u8, zone: SampleZone) {
+        self.synth.add_sample_zone(bank, program, zone);
+    }
+
+    pub fn load_sample_wav_slot(
+        &mut self,
+        bank: u16,
+        program: u8,
+        wav_bytes: &[u8],
+        config: SampleZoneConfig,
+        should_replace_slot: bool,
+    ) -> Result<(), MidistageError> {
+        let zone = SampleZone::from_wav_bytes(wav_bytes, config)?;
+        if should_replace_slot {
+            self.synth.mount_sample_slot(bank, program, vec![zone]);
+        } else {
+            self.synth.add_sample_zone(bank, program, zone);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_sample_pcm_slot(
+        &mut self,
+        bank: u16,
+        program: u8,
+        pcm_i16: &[i16],
+        channels: u16,
+        sample_rate: u32,
+        config: SampleZoneConfig,
+        should_replace_slot: bool,
+    ) -> Result<(), MidistageError> {
+        let zone = SampleZone::from_interleaved_i16(pcm_i16, channels, sample_rate, config)?;
+        if should_replace_slot {
+            self.synth.mount_sample_slot(bank, program, vec![zone]);
+        } else {
+            self.synth.add_sample_zone(bank, program, zone);
+        }
+        Ok(())
+    }
+
+    pub fn unload_sample_slot(&mut self, bank: u16, program: u8) {
+        self.synth.unmount_sample_slot(bank, program);
     }
 
     pub fn set_emit_external_midi(&mut self, enabled: bool) {

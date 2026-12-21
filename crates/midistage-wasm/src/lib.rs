@@ -1,7 +1,7 @@
 use std::ptr;
 use std::slice;
 
-use midistage_core::{MidiStageEngine, PlaybackScore};
+use midistage_core::{MidiStageEngine, PlaybackScore, SampleZoneConfig};
 
 const DEFAULT_BLOCK_CAPACITY: usize = 512;
 
@@ -299,6 +299,142 @@ pub unsafe extern "C" fn ms_unload_soundfont_slot(
     };
     h.engine
         .unload_soundfont_slot(bank as u16, (program & 0x7F) as u8);
+    h.clear_error();
+    0
+}
+
+/// Loads a `.wav` sample zone onto `(bank, program)`.
+/// If `config_ptr` is null or `config_len == 0`, uses `SampleZoneConfig::default()`.
+///
+/// # Safety
+/// `handle` must be valid, and any non-null pointer/length pair must reference valid linear memory.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn ms_load_sample_wav_slot(
+    handle: *mut WasmHandle,
+    bank: u32,
+    program: u32,
+    should_replace: u32,
+    config_ptr: *const u8,
+    config_len: usize,
+    wav_ptr: *const u8,
+    wav_len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let config: SampleZoneConfig = if config_ptr.is_null() || config_len == 0 {
+        SampleZoneConfig::default()
+    } else {
+        let cfg_bytes = slice::from_raw_parts(config_ptr, config_len);
+        match serde_json::from_slice(cfg_bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                h.set_error(&err.to_string());
+                return -1;
+            }
+        }
+    };
+    let wav_bytes = if wav_ptr.is_null() || wav_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(wav_ptr, wav_len)
+    };
+    match h.engine.load_sample_wav_slot(
+        bank as u16,
+        (program & 0x7F) as u8,
+        wav_bytes,
+        config,
+        should_replace != 0,
+    ) {
+        Ok(()) => {
+            h.clear_error();
+            0
+        }
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// Loads an interleaved little-endian `i16` PCM sample zone onto `(bank, program)`.
+///
+/// # Safety
+/// `handle` must be valid, and any non-null pointer/length pair must reference valid linear memory.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn ms_load_sample_pcm_slot(
+    handle: *mut WasmHandle,
+    bank: u32,
+    program: u32,
+    should_replace: u32,
+    sample_rate: u32,
+    channels: u32,
+    config_ptr: *const u8,
+    config_len: usize,
+    pcm_ptr: *const u8,
+    pcm_byte_len: usize,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    let config: SampleZoneConfig = if config_ptr.is_null() || config_len == 0 {
+        SampleZoneConfig::default()
+    } else {
+        let cfg_bytes = slice::from_raw_parts(config_ptr, config_len);
+        match serde_json::from_slice(cfg_bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                h.set_error(&err.to_string());
+                return -1;
+            }
+        }
+    };
+    let raw_bytes = if pcm_ptr.is_null() || pcm_byte_len < 2 {
+        &[]
+    } else {
+        slice::from_raw_parts(pcm_ptr, pcm_byte_len)
+    };
+    let sample_count = raw_bytes.len() / 2;
+    let mut pcm_i16 = Vec::with_capacity(sample_count);
+    for chunk in raw_bytes.chunks_exact(2) {
+        pcm_i16.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+
+    match h.engine.load_sample_pcm_slot(
+        bank as u16,
+        (program & 0x7F) as u8,
+        &pcm_i16,
+        channels.clamp(1, 8) as u16,
+        sample_rate,
+        config,
+        should_replace != 0,
+    ) {
+        Ok(()) => {
+            h.clear_error();
+            0
+        }
+        Err(err) => {
+            h.set_error(&err.to_string());
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ms_unload_sample_slot(
+    handle: *mut WasmHandle,
+    bank: u32,
+    program: u32,
+) -> i32 {
+    let Some(h) = handle.as_mut() else {
+        return -1;
+    };
+    h.engine
+        .unload_sample_slot(bank as u16, (program & 0x7F) as u8);
     h.clear_error();
     0
 }

@@ -7,7 +7,9 @@ use std::thread::{self, JoinHandle};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use crossbeam_channel::{bounded, Receiver, Sender};
-use midistage_core::{LoadSummary, MidiStageEngine, PlaybackScore, PlayheadSnapshot, RawMidiPacket};
+use midistage_core::{
+    LoadSummary, MidiStageEngine, PlaybackScore, PlayheadSnapshot, RawMidiPacket, SampleZoneConfig,
+};
 
 use crate::error::{CapabilityAttempt, NativeAudioStatus, NativeError, NativeMidiPortInfo, NativeMidiStatus};
 use crate::native_midi::NativeMidiRouter;
@@ -33,6 +35,28 @@ enum AudioCommand {
         reply: Sender<Result<(), NativeError>>,
     },
     UnloadSoundFontSlot {
+        bank: u16,
+        program: u8,
+    },
+    LoadSampleWavSlot {
+        bank: u16,
+        program: u8,
+        bytes: Vec<u8>,
+        config: SampleZoneConfig,
+        should_replace_slot: bool,
+        reply: Sender<Result<(), NativeError>>,
+    },
+    LoadSamplePcmSlot {
+        bank: u16,
+        program: u8,
+        pcm_i16: Vec<i16>,
+        channels: u16,
+        sample_rate: u32,
+        config: SampleZoneConfig,
+        should_replace_slot: bool,
+        reply: Sender<Result<(), NativeError>>,
+    },
+    UnloadSampleSlot {
         bank: u16,
         program: u8,
     },
@@ -279,6 +303,73 @@ impl NativeMidiStage {
     pub fn unload_soundfont_slot(&self, bank: u16, program: u8) -> Result<(), NativeError> {
         self.audio_cmd_tx
             .send(AudioCommand::UnloadSoundFontSlot { bank, program })
+            .map_err(|_| NativeError::ChannelClosed)
+    }
+
+    pub fn load_sample_wav_slot(
+        &self,
+        bank: u16,
+        program: u8,
+        bytes: Vec<u8>,
+        config: SampleZoneConfig,
+        should_replace_slot: bool,
+    ) -> Result<(), NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::LoadSampleWavSlot {
+                bank,
+                program,
+                bytes,
+                config,
+                should_replace_slot,
+                reply,
+            })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn load_sample_wav_file(
+        &self,
+        bank: u16,
+        program: u8,
+        file_path: &Path,
+        config: SampleZoneConfig,
+        should_replace_slot: bool,
+    ) -> Result<(), NativeError> {
+        let bytes = fs::read(file_path)?;
+        self.load_sample_wav_slot(bank, program, bytes, config, should_replace_slot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_sample_pcm_slot(
+        &self,
+        bank: u16,
+        program: u8,
+        pcm_i16: Vec<i16>,
+        channels: u16,
+        sample_rate: u32,
+        config: SampleZoneConfig,
+        should_replace_slot: bool,
+    ) -> Result<(), NativeError> {
+        let (reply, rx) = bounded(1);
+        self.audio_cmd_tx
+            .send(AudioCommand::LoadSamplePcmSlot {
+                bank,
+                program,
+                pcm_i16,
+                channels,
+                sample_rate,
+                config,
+                should_replace_slot,
+                reply,
+            })
+            .map_err(|_| NativeError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeError::ChannelClosed)?
+    }
+
+    pub fn unload_sample_slot(&self, bank: u16, program: u8) -> Result<(), NativeError> {
+        self.audio_cmd_tx
+            .send(AudioCommand::UnloadSampleSlot { bank, program })
             .map_err(|_| NativeError::ChannelClosed)
     }
 
@@ -711,6 +802,47 @@ fn process_audio_block(
             }
             AudioCommand::UnloadSoundFontSlot { bank, program } => {
                 engine.unload_soundfont_slot(bank, program);
+            }
+            AudioCommand::LoadSampleWavSlot {
+                bank,
+                program,
+                bytes,
+                config,
+                should_replace_slot,
+                reply,
+            } => {
+                let _ = reply.send(
+                    engine
+                        .load_sample_wav_slot(bank, program, &bytes, config, should_replace_slot)
+                        .map_err(NativeError::from),
+                );
+            }
+            AudioCommand::LoadSamplePcmSlot {
+                bank,
+                program,
+                pcm_i16,
+                channels,
+                sample_rate,
+                config,
+                should_replace_slot,
+                reply,
+            } => {
+                let _ = reply.send(
+                    engine
+                        .load_sample_pcm_slot(
+                            bank,
+                            program,
+                            &pcm_i16,
+                            channels,
+                            sample_rate,
+                            config,
+                            should_replace_slot,
+                        )
+                        .map_err(NativeError::from),
+                );
+            }
+            AudioCommand::UnloadSampleSlot { bank, program } => {
+                engine.unload_sample_slot(bank, program);
             }
             AudioCommand::Play => engine.play(),
             AudioCommand::Pause => engine.pause(),

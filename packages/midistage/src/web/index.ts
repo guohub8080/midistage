@@ -14,6 +14,7 @@ import type {
   PlayerClient,
   PlayheadListener,
   PlayheadSnapshot,
+  SampleZoneLoadOptions,
   SoundBankProvider,
   SoundFontSlotTarget,
   WebPlayerOptions,
@@ -151,6 +152,9 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     loadSoundFontSlot: (slot: SoundFontSlotTarget) => activeEngine.loadSoundFontSlot(slot),
     unloadSoundFontSlot: (slot: { bank: number; program: number }) =>
       activeEngine.unloadSoundFontSlot(slot),
+    loadSampleZone: (sampleOpts: SampleZoneLoadOptions) => activeEngine.loadSampleZone(sampleOpts),
+    unloadSampleSlot: (slot: { bank: number; program: number }) =>
+      activeEngine.unloadSampleSlot(slot),
     play: () => activeEngine.play(),
     pause: () => activeEngine.pause(),
     stop: () => activeEngine.stop(),

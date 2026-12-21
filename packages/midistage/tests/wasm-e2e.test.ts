@@ -18,6 +18,19 @@ interface RawWasmExports {
   ms_midi_out_ptr: (handle: number) => number
   ms_midi_out_len: (handle: number) => number
   ms_load_score_json: (handle: number, ptr: number, len: number) => number
+  ms_load_sample_pcm_slot: (
+    handle: number,
+    bank: number,
+    program: number,
+    shouldReplace: number,
+    sampleRate: number,
+    channels: number,
+    configPtr: number,
+    configLen: number,
+    pcmPtr: number,
+    pcmByteLen: number,
+  ) => number
+  ms_unload_sample_slot: (handle: number, bank: number, program: number) => number
   ms_set_transpose: (handle: number, semitones: number) => number
   ms_set_emit_external_midi: (handle: number, isEnabled: number) => number
   ms_play: (handle: number) => number
@@ -146,6 +159,45 @@ describe("compiled midistage_wasm.wasm end-to-end", () => {
       expect(snap.isPlaying).toBe(true)
       expect(snap.activeNoteIds).toContain("piano-c4")
       expect(snap.activeMeasureId).toBe("bar-1")
+
+      // Hot-mount a custom PCM sampler onto Piano (0:0) with rootPitch=60 and render pitch-shifted audio!
+      const sampleFrames = 2400
+      const sampleI16 = new Int16Array(sampleFrames)
+      for (let i = 0; i < sampleFrames; i += 1) {
+        sampleI16[i] = Math.round(Math.sin((i * 2 * Math.PI * 261.63) / 48_000) * 24_000)
+      }
+      const cfgBytes = new TextEncoder().encode(
+        JSON.stringify({ rootPitch: 60, loopMode: "sustain_loop", loopStart: 64, loopEnd: 2300 }),
+      )
+      const cfgPtr = wasm.ms_alloc(cfgBytes.byteLength)
+      const pcmBytes = new Uint8Array(sampleI16.buffer)
+      const pcmPtr = wasm.ms_alloc(pcmBytes.byteLength)
+      new Uint8Array(wasm.memory.buffer, cfgPtr, cfgBytes.byteLength).set(cfgBytes)
+      new Uint8Array(wasm.memory.buffer, pcmPtr, pcmBytes.byteLength).set(pcmBytes)
+      const samplerRc = wasm.ms_load_sample_pcm_slot(
+        handle,
+        0,
+        0,
+        1,
+        48_000,
+        1,
+        cfgPtr,
+        cfgBytes.byteLength,
+        pcmPtr,
+        pcmBytes.byteLength,
+      )
+      wasm.ms_free(pcmPtr, pcmBytes.byteLength)
+      wasm.ms_free(cfgPtr, cfgBytes.byteLength)
+      expect(samplerRc).toBe(0)
+
+      expect(wasm.ms_render(handle, 256)).toBe(0)
+      const samplerOut = new Float32Array(wasm.memory.buffer, wasm.ms_left_ptr(handle), 256)
+      let samplerPeak = 0
+      for (let i = 0; i < 256; i += 1) {
+        samplerPeak = Math.max(samplerPeak, Math.abs(defaultTo(samplerOut[i], 0)))
+      }
+      expect(samplerPeak).toBeGreaterThan(0.01)
+      expect(wasm.ms_unload_sample_slot(handle, 0, 0)).toBe(0)
     } finally {
       wasm.ms_destroy(handle)
     }

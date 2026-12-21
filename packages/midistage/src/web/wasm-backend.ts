@@ -11,6 +11,7 @@ import type {
   PlaybackScore,
   PlayheadListener,
   PlayheadSnapshot,
+  SampleZoneLoadOptions,
   SoundFontSlotTarget,
   TrackMuteOptions,
   TrackSoloOptions,
@@ -175,6 +176,75 @@ export class WebWasmBackend {
   async unloadSoundFontSlot(slot: { bank: number; program: number }): Promise<void> {
     await this.#call({
       command: "unload-sf2-slot",
+      payload: slot,
+    })
+  }
+
+  async loadSampleZone(options: SampleZoneLoadOptions): Promise<void> {
+    const shouldReplaceSlot = defaultTo(options.shouldReplaceSlot, true)
+    const configJson = isNotNil(options.config) ? JSON.stringify(options.config) : ""
+
+    if (isNotNil(options.wavBytes)) {
+      const copy = options.wavBytes.slice()
+      await this.#call({
+        command: "load-sample-wav-slot",
+        payload: {
+          bank: options.bank,
+          program: options.program,
+          shouldReplaceSlot,
+          configJson,
+          buffer: copy.buffer,
+        },
+        transfer: [copy.buffer],
+      })
+      return
+    }
+
+    if (isNotNil(options.audioBytes)) {
+      const decoded = await this.#audioContext.decodeAudioData(options.audioBytes.slice().buffer)
+      const pcm = audioBufferToInterleavedI16(decoded)
+      await this.#call({
+        command: "load-sample-pcm-slot",
+        payload: {
+          bank: options.bank,
+          program: options.program,
+          shouldReplaceSlot,
+          sampleRate: Math.round(decoded.sampleRate),
+          channels: Math.min(2, Math.max(1, decoded.numberOfChannels)),
+          configJson,
+          buffer: pcm.buffer,
+        },
+        transfer: [pcm.buffer],
+      })
+      return
+    }
+
+    if (isNotNil(options.pcm)) {
+      const sampleRate = defaultTo(options.sampleRate, Math.round(this.#audioContext.sampleRate))
+      const channels = defaultTo(options.channels, 1)
+      const pcmI16 = toInt16Copy(options.pcm)
+      await this.#call({
+        command: "load-sample-pcm-slot",
+        payload: {
+          bank: options.bank,
+          program: options.program,
+          shouldReplaceSlot,
+          sampleRate,
+          channels,
+          configJson,
+          buffer: pcmI16.buffer,
+        },
+        transfer: [pcmI16.buffer],
+      })
+      return
+    }
+
+    throw new Error("loadSampleZone requires one of wavBytes, audioBytes, or pcm")
+  }
+
+  async unloadSampleSlot(slot: { bank: number; program: number }): Promise<void> {
+    await this.#call({
+      command: "unload-sample-slot",
       payload: slot,
     })
   }
@@ -375,4 +445,39 @@ async function resolveWasmBytes(options: WebPlayerOptions): Promise<ArrayBuffer>
     throw new Error(`failed to fetch midistage_wasm.wasm (${response.status})`)
   }
   return response.arrayBuffer()
+}
+
+function toInt16Copy(pcm: Int16Array | Float32Array): Int16Array {
+  if (pcm instanceof Int16Array) {
+    return pcm.slice()
+  }
+  const out = new Int16Array(pcm.length)
+  for (let i = 0; i < pcm.length; i += 1) {
+    const raw = defaultTo(pcm[i], 0)
+    const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0
+    out[i] = Math.round(clamped * 32767)
+  }
+  return out
+}
+
+function audioBufferToInterleavedI16(buffer: AudioBuffer): Int16Array {
+  const frames = buffer.length
+  const ch = Math.min(2, Math.max(1, buffer.numberOfChannels))
+  const out = new Int16Array(frames * ch)
+  const left = buffer.getChannelData(0)
+  const right = ch > 1 ? buffer.getChannelData(1) : void 0
+
+  for (let i = 0; i < frames; i += 1) {
+    const lRaw = defaultTo(left[i], 0)
+    const lSafe = Number.isFinite(lRaw) ? Math.max(-1, Math.min(1, lRaw)) : 0
+    if (ch === 1) {
+      out[i] = Math.round(lSafe * 32767)
+    } else {
+      const rRaw = isNotNil(right) ? defaultTo(right[i], 0) : lSafe
+      const rSafe = Number.isFinite(rRaw) ? Math.max(-1, Math.min(1, rRaw)) : 0
+      out[i * 2] = Math.round(lSafe * 32767)
+      out[i * 2 + 1] = Math.round(rSafe * 32767)
+    }
+  }
+  return out
 }

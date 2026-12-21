@@ -222,7 +222,34 @@ async function handleFile(file) {
     setStatus(`Loaded MIDI: ${file.name} (${summary.durationSeconds.toFixed(2)}s, ${summary.tracks.length} tracks)`)
     return
   }
-  setStatus(`Unsupported file extension: ${file.name} (drop .mid or .sf2)`)
+  if (
+    lower.endsWith(".wav") ||
+    lower.endsWith(".mp3") ||
+    lower.endsWith(".ogg") ||
+    lower.endsWith(".flac") ||
+    lower.endsWith(".m4a")
+  ) {
+    const rootPitch = Number(el("select-sample-root").value)
+    setStatus(`Loading custom sampler ${file.name} (root=${rootPitch}) onto Piano slot (0:0)...`)
+    const opts = {
+      bank: 0,
+      program: 0,
+      shouldReplaceSlot: true,
+      config: {
+        rootPitch,
+        loopMode: "none",
+        shouldTrackPitch: true,
+      },
+    }
+    if (lower.endsWith(".wav")) {
+      await player.loadSampleZone({ ...opts, wavBytes: bytes })
+    } else {
+      await player.loadSampleZone({ ...opts, audioBytes: bytes })
+    }
+    setStatus(`Mounted custom sample "${file.name}" on slot (0:0, root=${rootPitch}) — press Play!`)
+    return
+  }
+  setStatus(`Unsupported file extension: ${file.name} (drop .mid, .sf2, or .wav/.mp3/.ogg)`)
 }
 
 async function boot() {
@@ -275,9 +302,18 @@ async function boot() {
     }
   }
 
+  el("btn-pick-sample").onclick = () => el("input-sample").click()
+  el("input-sample").onchange = async (event) => {
+    const file = event.target.files?.[0]
+    if (isNotNil(file)) {
+      await handleFile(file)
+    }
+  }
+
   el("btn-clear-sf2").onclick = async () => {
     await player.clearSoundFontFull()
-    setStatus("Cleared external SoundFont — active 0 KB built-in waveform fallback.")
+    await player.unloadSampleSlot({ bank: 0, program: 0 })
+    setStatus("Cleared external SoundFont & custom sample — active 0 KB built-in waveform fallback.")
   }
 
   const dropzone = el("dropzone")

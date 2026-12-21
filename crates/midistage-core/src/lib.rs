@@ -4,6 +4,7 @@ pub mod error;
 pub mod meter;
 pub mod midi_parser;
 pub mod model;
+pub mod sampler;
 pub mod synth;
 pub mod tempo;
 
@@ -17,6 +18,9 @@ pub use model::{
     RawMidiPacket, RequiredProgram, ScoreControlEvent, ScoreControlKind, ScoreNote, ScoreTrack,
     TempoCurveKind, TempoPoint, TimeSignaturePoint, TimelineEvent, TimelineEventKind, TrackSummary,
     DRUM_BANK, DRUM_CHANNEL, MIDI_CHANNEL_COUNT,
+};
+pub use sampler::{
+    parse_wav_pcm, DecodedWav, SampleLoopMode, SampleZone, SampleZoneConfig, SamplerInstrument,
 };
 pub use synth::{FallbackSynth, SlottedSynthRouter, SynthBackend};
 pub use tempo::TempoMap;

@@ -135,6 +135,43 @@ export interface SoundFontSlotTarget {
   bytes: Uint8Array
 }
 
+export type SampleLoopMode = "none" | "continuous" | "sustain_loop"
+
+export interface SampleZoneConfig {
+  rootPitch?: number
+  fineTuneCents?: number
+  keyLo?: number
+  keyHi?: number
+  velLo?: number
+  velHi?: number
+  loopMode?: SampleLoopMode
+  loopStart?: number
+  loopEnd?: number
+  attackSec?: number
+  decaySec?: number
+  sustainLevel?: number
+  releaseSec?: number
+  gain?: number
+  pan?: number
+  isOneShot?: boolean
+  shouldTrackPitch?: boolean
+}
+
+export interface SampleZoneLoadOptions {
+  bank: number
+  program: number
+  shouldReplaceSlot?: boolean
+  config?: SampleZoneConfig
+  /** Raw `.wav` bytes (decoded in Rust core on both native & WASM). */
+  wavBytes?: Uint8Array
+  /** Compressed browser audio bytes (`.mp3`/`.ogg`/`.flac`/`.wav`, decoded via AudioContext). */
+  audioBytes?: Uint8Array
+  /** Pre-decoded interleaved PCM samples (mono or stereo). */
+  pcm?: Int16Array | Float32Array
+  sampleRate?: number
+  channels?: number
+}
+
 export interface SoundBankHydrationContext {
   requiredPrograms: RequiredProgram[]
   loadFullSoundFont: (bytes: Uint8Array) => Promise<void>
@@ -181,6 +218,8 @@ export interface PlayerClient {
   clearSoundFontFull: () => Promise<void>
   loadSoundFontSlot: (slot: SoundFontSlotTarget) => Promise<void>
   unloadSoundFontSlot: (slot: { bank: number; program: number }) => Promise<void>
+  loadSampleZone: (options: SampleZoneLoadOptions) => Promise<void>
+  unloadSampleSlot: (slot: { bank: number; program: number }) => Promise<void>
   play: () => Promise<void>
   pause: () => Promise<void>
   stop: () => Promise<void>

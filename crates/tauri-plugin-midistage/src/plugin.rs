@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use midistage_core::{LoadSummary, PlaybackScore, PlayheadSnapshot};
+use midistage_core::{LoadSummary, PlaybackScore, PlayheadSnapshot, SampleZoneConfig};
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{Manager, Runtime, State};
 
@@ -138,6 +138,81 @@ fn unload_soundfont_slot(
 }
 
 #[tauri::command]
+fn load_sample_wav_slot(
+    state: State<'_, PluginState>,
+    bank: u16,
+    program: u8,
+    bytes: Vec<u8>,
+    config: Option<SampleZoneConfig>,
+    should_replace_slot: Option<bool>,
+) -> Result<(), NativeError> {
+    state.with_stage(|stage| {
+        stage.load_sample_wav_slot(
+            bank,
+            program,
+            bytes,
+            config.unwrap_or_default(),
+            should_replace_slot.unwrap_or(true),
+        )
+    })
+}
+
+#[tauri::command]
+fn load_sample_wav_file(
+    state: State<'_, PluginState>,
+    bank: u16,
+    program: u8,
+    file_path: String,
+    config: Option<SampleZoneConfig>,
+    should_replace_slot: Option<bool>,
+) -> Result<(), NativeError> {
+    let path = PathBuf::from(file_path);
+    state.with_stage(|stage| {
+        stage.load_sample_wav_file(
+            bank,
+            program,
+            &path,
+            config.unwrap_or_default(),
+            should_replace_slot.unwrap_or(true),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn load_sample_pcm_slot(
+    state: State<'_, PluginState>,
+    bank: u16,
+    program: u8,
+    pcm_i16: Vec<i16>,
+    channels: u16,
+    sample_rate: u32,
+    config: Option<SampleZoneConfig>,
+    should_replace_slot: Option<bool>,
+) -> Result<(), NativeError> {
+    state.with_stage(|stage| {
+        stage.load_sample_pcm_slot(
+            bank,
+            program,
+            pcm_i16,
+            channels,
+            sample_rate,
+            config.unwrap_or_default(),
+            should_replace_slot.unwrap_or(true),
+        )
+    })
+}
+
+#[tauri::command]
+fn unload_sample_slot(
+    state: State<'_, PluginState>,
+    bank: u16,
+    program: u8,
+) -> Result<(), NativeError> {
+    state.with_stage(|stage| stage.unload_sample_slot(bank, program))
+}
+
+#[tauri::command]
 fn play(state: State<'_, PluginState>) -> Result<(), NativeError> {
     state.with_stage(|stage| stage.play())
 }
@@ -237,6 +312,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             clear_soundfont,
             load_soundfont_slot,
             unload_soundfont_slot,
+            load_sample_wav_slot,
+            load_sample_wav_file,
+            load_sample_pcm_slot,
+            unload_sample_slot,
             play,
             pause,
             stop,

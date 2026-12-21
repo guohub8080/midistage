@@ -32,6 +32,29 @@ interface MidiStageWasmExports {
     len: number,
   ) => number
   ms_unload_soundfont_slot: (handle: number, bank: number, program: number) => number
+  ms_load_sample_wav_slot: (
+    handle: number,
+    bank: number,
+    program: number,
+    shouldReplace: number,
+    configPtr: number,
+    configLen: number,
+    wavPtr: number,
+    wavLen: number,
+  ) => number
+  ms_load_sample_pcm_slot: (
+    handle: number,
+    bank: number,
+    program: number,
+    shouldReplace: number,
+    sampleRate: number,
+    channels: number,
+    configPtr: number,
+    configLen: number,
+    pcmPtr: number,
+    pcmByteLen: number,
+  ) => number
+  ms_unload_sample_slot: (handle: number, bank: number, program: number) => number
   ms_play: (handle: number) => number
   ms_pause: (handle: number) => number
   ms_stop: (handle: number) => number
@@ -344,6 +367,69 @@ class MidiStageWorkletProcessor extends BaseWorkletProcessor {
         this.#assertRc(wasm.ms_unload_soundfont_slot(this.#handle, payload.bank, payload.program))
         return void 0
       }
+      case "load-sample-wav-slot": {
+        const payload = msg.payload as {
+          bank: number
+          program: number
+          shouldReplaceSlot: boolean
+          configJson: string
+          buffer: ArrayBuffer
+        }
+        const cfgBytes = payload.configJson.length > 0 ? encodeUtf8(payload.configJson) : new Uint8Array(0)
+        const rc = this.#withTwoBytes({
+          first: cfgBytes,
+          second: new Uint8Array(payload.buffer),
+          fn: (slices) =>
+            wasm.ms_load_sample_wav_slot(
+              this.#handle,
+              payload.bank,
+              payload.program,
+              payload.shouldReplaceSlot ? 1 : 0,
+              slices.firstPtr,
+              slices.firstLen,
+              slices.secondPtr,
+              slices.secondLen,
+            ),
+        })
+        this.#assertRc(rc)
+        return void 0
+      }
+      case "load-sample-pcm-slot": {
+        const payload = msg.payload as {
+          bank: number
+          program: number
+          shouldReplaceSlot: boolean
+          sampleRate: number
+          channels: number
+          configJson: string
+          buffer: ArrayBuffer
+        }
+        const cfgBytes = payload.configJson.length > 0 ? encodeUtf8(payload.configJson) : new Uint8Array(0)
+        const rc = this.#withTwoBytes({
+          first: cfgBytes,
+          second: new Uint8Array(payload.buffer),
+          fn: (slices) =>
+            wasm.ms_load_sample_pcm_slot(
+              this.#handle,
+              payload.bank,
+              payload.program,
+              payload.shouldReplaceSlot ? 1 : 0,
+              payload.sampleRate,
+              payload.channels,
+              slices.firstPtr,
+              slices.firstLen,
+              slices.secondPtr,
+              slices.secondLen,
+            ),
+        })
+        this.#assertRc(rc)
+        return void 0
+      }
+      case "unload-sample-slot": {
+        const payload = msg.payload as { bank: number; program: number }
+        this.#assertRc(wasm.ms_unload_sample_slot(this.#handle, payload.bank, payload.program))
+        return void 0
+      }
       case "play":
         this.#assertRc(wasm.ms_play(this.#handle))
         return void 0
@@ -450,6 +536,48 @@ class MidiStageWorkletProcessor extends BaseWorkletProcessor {
     } finally {
       if (len > 0 && ptr !== 0) {
         wasm.ms_free(ptr, len)
+      }
+    }
+  }
+
+  #withTwoBytes(args: {
+    first: Uint8Array
+    second: Uint8Array
+    fn: (slices: {
+      firstPtr: number
+      firstLen: number
+      secondPtr: number
+      secondLen: number
+    }) => number
+  }): number {
+    const wasm = this.#requireWasm()
+    const firstLen = args.first.byteLength
+    const secondLen = args.second.byteLength
+    const firstPtr = firstLen > 0 ? wasm.ms_alloc(firstLen) : 0
+    if (firstLen > 0 && firstPtr === 0) {
+      throw new Error(`WASM allocation failed for ${firstLen} bytes`)
+    }
+    let secondPtr = 0
+    try {
+      if (secondLen > 0) {
+        secondPtr = wasm.ms_alloc(secondLen)
+        if (secondPtr === 0) {
+          throw new Error(`WASM allocation failed for ${secondLen} bytes`)
+        }
+      }
+      if (firstLen > 0) {
+        new Uint8Array(wasm.memory.buffer, firstPtr, firstLen).set(args.first)
+      }
+      if (secondLen > 0) {
+        new Uint8Array(wasm.memory.buffer, secondPtr, secondLen).set(args.second)
+      }
+      return args.fn({ firstPtr, firstLen, secondPtr, secondLen })
+    } finally {
+      if (secondLen > 0 && secondPtr !== 0) {
+        wasm.ms_free(secondPtr, secondLen)
+      }
+      if (firstLen > 0 && firstPtr !== 0) {
+        wasm.ms_free(firstPtr, firstLen)
       }
     }
   }

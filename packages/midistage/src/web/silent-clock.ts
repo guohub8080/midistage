@@ -9,6 +9,7 @@ import type {
   PlaybackScore,
   PlayheadListener,
   PlayheadSnapshot,
+  SampleZoneLoadOptions,
   SoundFontSlotTarget,
   TrackMuteOptions,
   TrackSoloOptions,
@@ -120,6 +121,16 @@ export class SilentClockBackend {
   }
 
   async unloadSoundFontSlot(_slot: { bank: number; program: number }): Promise<void> {
+    // Silent clock does not synthesize audio.
+  }
+
+  async loadSampleZone(options: SampleZoneLoadOptions): Promise<void> {
+    if (isNil(options.wavBytes) && isNil(options.audioBytes) && isNil(options.pcm)) {
+      throw new Error("loadSampleZone requires one of wavBytes, audioBytes, or pcm")
+    }
+  }
+
+  async unloadSampleSlot(_slot: { bank: number; program: number }): Promise<void> {
     // Silent clock does not synthesize audio.
   }
 

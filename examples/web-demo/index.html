@@ -234,10 +234,20 @@
             <input id="input-sf2" type="file" accept=".sf2" hidden />
             <button id="btn-pick-sf2" type="button">Load Full .sf2</button>
           </label>
-          <button id="btn-clear-sf2" type="button">Use 0 KB Fallback</button>
+          <label>
+            <input id="input-sample" type="file" accept=".wav,.mp3,.ogg,.flac,.m4a" hidden />
+            <button id="btn-pick-sample" type="button">Load Custom Sample (.wav/.mp3)</button>
+          </label>
+          <select id="select-sample-root" title="Sample root pitch">
+            <option value="48">Root: C3 (48)</option>
+            <option value="60" selected>Root: C4 (60)</option>
+            <option value="69">Root: A4 (69)</option>
+            <option value="72">Root: C5 (72)</option>
+          </select>
+          <button id="btn-clear-sf2" type="button">Reset to 0 KB Fallback</button>
         </div>
         <div id="dropzone" class="dropzone">
-          Drag &amp; drop any <strong>.mid</strong> or <strong>.sf2</strong> file here (zero bundled SoundFont; 0 KB fallback sounds immediately)
+          Drag &amp; drop any <strong>.mid</strong>, <strong>.sf2</strong>, or custom audio sample (<strong>.wav / .mp3 / .ogg</strong>) here — samples pitch-shift across MIDI notes immediately
         </div>
         <div id="status-line" class="status-line">Ready. Click "Load Built-in Demo" or drop a .mid file.</div>
       </div>

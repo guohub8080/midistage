@@ -16,6 +16,7 @@ import type {
   PlayerClient,
   PlayheadListener,
   PlayheadSnapshot,
+  SampleZoneLoadOptions,
   SoundBankProvider,
   SoundFontSlotTarget,
   TrackMuteOptions,
@@ -180,6 +181,79 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     loadSoundFontSlot,
     unloadSoundFontSlot: (slot: { bank: number; program: number }) =>
       invoke<void>("plugin:midistage|unload_soundfont_slot", {
+        bank: slot.bank,
+        program: slot.program,
+      }),
+    loadSampleZone: async (sampleOpts: SampleZoneLoadOptions) => {
+      const shouldReplaceSlot = defaultTo(sampleOpts.shouldReplaceSlot, true)
+      if (isNotNil(sampleOpts.wavBytes)) {
+        await invoke<void>("plugin:midistage|load_sample_wav_slot", {
+          bank: sampleOpts.bank,
+          program: sampleOpts.program,
+          bytes: Array.from(sampleOpts.wavBytes),
+          config: sampleOpts.config,
+          shouldReplaceSlot,
+        })
+        return
+      }
+      if (isNotNil(sampleOpts.pcm)) {
+        const pcmArr: number[] = []
+        if (sampleOpts.pcm instanceof Int16Array) {
+          for (let i = 0; i < sampleOpts.pcm.length; i += 1) {
+            pcmArr.push(defaultTo(sampleOpts.pcm[i], 0))
+          }
+        } else {
+          for (let i = 0; i < sampleOpts.pcm.length; i += 1) {
+            const raw = defaultTo(sampleOpts.pcm[i], 0)
+            const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0
+            pcmArr.push(Math.round(clamped * 32767))
+          }
+        }
+        await invoke<void>("plugin:midistage|load_sample_pcm_slot", {
+          bank: sampleOpts.bank,
+          program: sampleOpts.program,
+          pcmI16: pcmArr,
+          channels: defaultTo(sampleOpts.channels, 1),
+          sampleRate: defaultTo(sampleOpts.sampleRate, 48_000),
+          config: sampleOpts.config,
+          shouldReplaceSlot,
+        })
+        return
+      }
+      if (isNotNil(sampleOpts.audioBytes)) {
+        const ctx = new globalThis.AudioContext()
+        try {
+          const decoded = await ctx.decodeAudioData(sampleOpts.audioBytes.slice().buffer)
+          const ch = Math.min(2, Math.max(1, decoded.numberOfChannels))
+          const left = decoded.getChannelData(0)
+          const right = ch > 1 ? decoded.getChannelData(1) : void 0
+          const pcmArr: number[] = []
+          for (let i = 0; i < decoded.length; i += 1) {
+            const l = defaultTo(left[i], 0)
+            pcmArr.push(Math.round((Number.isFinite(l) ? Math.max(-1, Math.min(1, l)) : 0) * 32767))
+            if (ch > 1) {
+              const r = isNotNil(right) ? defaultTo(right[i], 0) : l
+              pcmArr.push(Math.round((Number.isFinite(r) ? Math.max(-1, Math.min(1, r)) : 0) * 32767))
+            }
+          }
+          await invoke<void>("plugin:midistage|load_sample_pcm_slot", {
+            bank: sampleOpts.bank,
+            program: sampleOpts.program,
+            pcmI16: pcmArr,
+            channels: ch,
+            sampleRate: Math.round(decoded.sampleRate),
+            config: sampleOpts.config,
+            shouldReplaceSlot,
+          })
+        } finally {
+          await ctx.close().catch(() => void 0)
+        }
+        return
+      }
+      throw new Error("loadSampleZone requires one of wavBytes, audioBytes, or pcm")
+    },
+    unloadSampleSlot: (slot: { bank: number; program: number }) =>
+      invoke<void>("plugin:midistage|unload_sample_slot", {
         bank: slot.bank,
         program: slot.program,
       }),

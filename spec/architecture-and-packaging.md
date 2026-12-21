@@ -121,9 +121,13 @@ midistage/
 3. **内置 0 KB 纯代码兜底合成器**：
    - 任何乐器在 `.sf2` 未提供或尚在下载期间，自动由零资源基础波形合成器顶上，保证 **0ms 首响且永不因缺少音色而报错**。
 
-### 分槽热插拔合成架构
-- `midistage-core` 内部按 `(bank, program)` 路由到轻量 `Synthesizer` 槽位（或多个共享一个整包 `SoundFont` 的通道路由），各声部 PCM 相加输出。
-- 单个乐器 `.sf2` 切片加载完成并挂载到对应槽位时，**不重建其他已就绪槽位，不打断其他正在发声的声部**。
+### 分槽热插拔合成架构（含自定义纯采样器）
+- `midistage-core` 内部按 `(bank, program)` 依严格优先级路由：
+  1. **自定义多音区采样器槽位（`SampleSlot`）**：支持直接挂载裸 `.wav`（纯 Rust 解码）或紧凑 `i16` PCM（Web 端可通过 `AudioContext.decodeAudioData` 解码 `.mp3`/`.ogg`/`.flac`），支持单音采样 4 点 Hermite 插值变调演奏与多音区/多力度自定义鼓组映射（`keyLo..=keyHi`、`velLo..=velHi`、`isOneShot`、`shouldTrackPitch`、`loopMode`）；
+  2. **单乐器 SoundFont 槽位（`rustysynth` 切片）**；
+  3. **整包 SoundFont 银行**；
+  4. **0 KB 纯代码兜底合成器**。
+- 单个乐器 `.sf2` 切片或自定义采样挂载到对应槽位时，**不重建其他已就绪槽位，不打断其他正在发声的声部**。
 
 ---
 
