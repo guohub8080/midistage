@@ -7,10 +7,10 @@ use midistage_sf2_split::{split_soundfont_file_with_options, SplitOptions};
 
 fn print_usage() {
     eprintln!(
-        "Usage: midistage-sf2-split <input.sf2> --out <output-dir> [--preset <bank>:<program>]... [--plain-filenames]"
+        "Usage: midistage-sf2-split <input.sf2> --out <output-dir> [--namespace <ns>] [--preset <bank>:<program>]... [--plain-filenames]"
     );
-    eprintln!("  Splits a SoundFont 2 (.sf2) into content-hashed per-instrument .sf2 slices + manifest.json.");
-    eprintln!("  Example: midistage-sf2-split gm.sf2 --out ./cdn-sf2 --preset 0:0 --preset 128:0");
+    eprintln!("  Splits a SoundFont 2 (.sf2) into content-hashed per-instrument .sf2 slices + dual-compatible manifest.json.");
+    eprintln!("  Example: midistage-sf2-split gm.sf2 --out ./expub-soundfont/gm-lite --namespace expub/gm-lite");
 }
 
 fn parse_preset_arg(raw: &str) -> Result<(u16, u8), String> {
@@ -46,6 +46,14 @@ fn main() -> ExitCode {
         match args[idx].as_str() {
             "--plain-filenames" => {
                 options.should_hash_filenames = false;
+            }
+            "--namespace" | "-n" => {
+                idx += 1;
+                let Some(ns) = args.get(idx) else {
+                    eprintln!("[ERROR] missing namespace after --namespace");
+                    return ExitCode::from(2);
+                };
+                options.namespace = Some(ns.clone());
             }
             "--out" | "-o" => {
                 idx += 1;

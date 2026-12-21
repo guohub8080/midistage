@@ -15,11 +15,16 @@ pub use sha256::sha256_hex;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestEntry {
+    /// Namespaced midistage sound ID (e.g. `expub/gm/0-0-acoustic-grand-piano`), directly consumable by `loadSoundFontManifest`.
+    pub id: String,
+    pub kind: String,
+    pub label: String,
     pub bank: u16,
     pub program: u8,
     pub name: String,
     pub file: String,
     pub bytes: usize,
+    pub size_bytes: usize,
     pub sha256: String,
 }
 
@@ -27,6 +32,8 @@ pub struct ManifestEntry {
 #[serde(rename_all = "camelCase")]
 pub struct SplitManifest {
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub entries: Vec<ManifestEntry>,
 }
 
@@ -40,17 +47,51 @@ pub struct SlicedPreset {
     pub sha256: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitOptions {
     /// Appends 8-char SHA-256 hash into filenames (`bank000-prog000.<sha8>.sf2`) for immutable CDN caching.
     pub should_hash_filenames: bool,
+    /// Optional namespace prefix for generated `id` fields (e.g. `"expub/gm"` -> `"expub/gm/0-0-piano"`).
+    pub namespace: Option<String>,
 }
 
 impl Default for SplitOptions {
     fn default() -> Self {
         Self {
             should_hash_filenames: true,
+            namespace: None,
         }
+    }
+}
+
+fn slugify_preset_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn build_entry_id(namespace: Option<&str>, bank: u16, program: u8, name: &str) -> String {
+    let slug = slugify_preset_name(name);
+    let leaf = if slug.is_empty() {
+        format!("{bank}-{program}")
+    } else {
+        format!("{bank}-{program}-{slug}")
+    };
+    match namespace.map(|s| s.trim().trim_matches('/')).filter(|s| !s.is_empty()) {
+        Some(ns) => format!("{ns}/{leaf}"),
+        None => leaf,
     }
 }
 
@@ -110,18 +151,35 @@ pub fn split_soundfont_bytes_with_options(
             candidate
         };
 
+        let id = build_entry_id(options.namespace.as_deref(), bank, program, &name);
         entries.push(ManifestEntry {
+            id,
+            kind: "sf2".to_owned(),
+            label: name.clone(),
             bank,
             program,
             name,
             file: file_name,
             bytes: byte_len,
+            size_bytes: byte_len,
             sha256: hash,
         });
     }
 
     entries.sort_by_key(|e| (e.bank, e.program));
-    Ok((SplitManifest { version: 1, entries }, slices))
+    let clean_ns = options
+        .namespace
+        .as_deref()
+        .map(|s| s.trim().trim_matches('/').to_owned())
+        .filter(|s| !s.is_empty());
+    Ok((
+        SplitManifest {
+            version: 1,
+            namespace: clean_ns,
+            entries,
+        },
+        slices,
+    ))
 }
 
 /// Reads an `.sf2` file from disk, writes each deduplicated preset `.sf2` and `manifest.json` into `out_dir`.
@@ -430,5 +488,32 @@ mod tests {
                 acc.max(s.abs())
             });
         assert!(peak > 0.01, "expected audible rustysynth PCM from sliced SF2, peak={peak}");
+    }
+
+    #[test]
+    fn emits_namespaced_dual_compatible_manifest_fields() {
+        let sf2 = build_synthetic_multi_preset_sf2();
+        let (manifest, _slices) = split_soundfont_bytes_with_options(
+            &sf2,
+            None,
+            SplitOptions {
+                should_hash_filenames: true,
+                namespace: Some("expub/gm-lite".to_owned()),
+            },
+        )
+        .expect("split with namespace");
+
+        assert_eq!(manifest.version, 1);
+        assert_eq!(manifest.namespace.as_deref(), Some("expub/gm-lite"));
+        let piano = manifest
+            .entries
+            .iter()
+            .find(|e| e.bank == 0 && e.program == 0)
+            .expect("piano entry");
+        assert_eq!(piano.id, "expub/gm-lite/0-0-piano");
+        assert_eq!(piano.kind, "sf2");
+        assert_eq!(piano.label, "Piano");
+        assert_eq!(piano.size_bytes, piano.bytes);
+        assert_eq!(piano.sha256.len(), 64);
     }
 }
