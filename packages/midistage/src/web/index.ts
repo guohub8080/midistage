@@ -9,6 +9,7 @@ import type {
   AudioBackendKind,
   CapabilityAttempt,
   CapabilityReport,
+  InstallWinmmDriverOptions,
   LiveMidiMessage,
   LiveSoundFontBindingOptions,
   LoadSummary,
@@ -465,9 +466,22 @@ export async function createWebPlayer(options?: WebPlayerInternalOptions): Promi
     requestMidiAccess,
     getWinmmDriverStatus: async (): Promise<WinmmDriverStatus> => ({
       isSupportedOs: false,
+      hasEmbeddedDll: false,
       isRegistered: false,
       portName: "MidiStage",
     }),
+    installWinmmDriver: async (
+      _options?: InstallWinmmDriverOptions,
+    ): Promise<WinmmDriverStatus> => {
+      throw new Error(
+        "winmm_driver_requires_tauri_windows: installing the embedded pure-Rust Windows WinMM driver requires running inside Tauri 2 on Windows",
+      )
+    },
+    uninstallWinmmDriver: async (): Promise<WinmmDriverStatus> => {
+      throw new Error(
+        "winmm_driver_requires_tauri_windows: uninstalling the Windows WinMM driver requires running inside Tauri 2 on Windows",
+      )
+    },
     listMidiPorts: async (): Promise<MidiOutputPortInfo[]> => {
       if (isNotNil(midiManager)) {
         return midiManager.listPorts()

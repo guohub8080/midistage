@@ -13,6 +13,8 @@ Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sam
 - `allow-send-midi-out`
 - `allow-set-local-audio-muted`
 - `allow-get-winmm-driver-status`
+- `allow-install-winmm-driver`
+- `allow-uninstall-winmm-driver`
 - `allow-list-midi-input-ports`
 - `allow-select-midi-input-port`
 - `allow-create-virtual-midi-input`
@@ -297,6 +299,32 @@ Enables the init_midi command without any pre-configured scope.
 <td>
 
 Denies the init_midi command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-install-winmm-driver`
+
+</td>
+<td>
+
+Enables the install_winmm_driver command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-install-winmm-driver`
+
+</td>
+<td>
+
+Denies the install_winmm_driver command without any pre-configured scope.
 
 </td>
 </tr>
@@ -1363,6 +1391,32 @@ Enables the switch_output_device command without any pre-configured scope.
 <td>
 
 Denies the switch_output_device command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-uninstall-winmm-driver`
+
+</td>
+<td>
+
+Enables the uninstall_winmm_driver command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-uninstall-winmm-driver`
+
+</td>
+<td>
+
+Denies the uninstall_winmm_driver command without any pre-configured scope.
 
 </td>
 </tr>

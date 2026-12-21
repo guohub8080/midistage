@@ -1,3 +1,4 @@
+#[cfg(not(midistage_winmm_dll_only))]
 use serde::{Deserialize, Serialize};
 
 /// Default custom display name shown in external Windows DAWs (Cubase / Ableton / FL Studio / Reaper).
@@ -64,10 +65,12 @@ impl WinmmWirePacket {
 }
 
 /// Diagnostic status of the pure-Rust Windows user-mode WinMM virtual MIDI driver (`Drivers32`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(midistage_winmm_dll_only), derive(Serialize, Deserialize))]
+#[cfg_attr(not(midistage_winmm_dll_only), serde(rename_all = "camelCase"))]
 pub struct WinmmDriverStatus {
     pub is_supported_os: bool,
+    pub has_embedded_dll: bool,
     pub is_registered: bool,
     pub registry_slot: Option<String>,
     pub dll_path: Option<String>,

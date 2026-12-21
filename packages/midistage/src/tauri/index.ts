@@ -10,6 +10,7 @@ import type {
   BarBeatTarget,
   CapabilityAttempt,
   CapabilityReport,
+  InstallWinmmDriverOptions,
   LiveMidiMessage,
   LiveSoundFontBindingOptions,
   LoadSummary,
@@ -882,6 +883,12 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     requestMidiAccess,
     getWinmmDriverStatus: () =>
       invoke<WinmmDriverStatus>("plugin:midistage|get_winmm_driver_status"),
+    installWinmmDriver: (installOpts?: InstallWinmmDriverOptions) =>
+      invoke<WinmmDriverStatus>("plugin:midistage|install_winmm_driver", {
+        portName: installOpts?.portName,
+      }),
+    uninstallWinmmDriver: () =>
+      invoke<WinmmDriverStatus>("plugin:midistage|uninstall_winmm_driver"),
     listMidiPorts: async () => {
       if (capabilities.midi.activeBackend === "web-midi" && isNotNil(fallbackWebMidi)) {
         return fallbackWebMidi.listPorts()

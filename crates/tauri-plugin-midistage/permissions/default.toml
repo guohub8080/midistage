@@ -12,6 +12,8 @@ permissions = [
   "allow-send-midi-out",
   "allow-set-local-audio-muted",
   "allow-get-winmm-driver-status",
+  "allow-install-winmm-driver",
+  "allow-uninstall-winmm-driver",
   "allow-list-midi-input-ports",
   "allow-select-midi-input-port",
   "allow-create-virtual-midi-input",

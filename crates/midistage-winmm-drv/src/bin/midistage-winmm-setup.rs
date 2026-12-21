@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use midistage_winmm::{
-    install_driver, query_driver_status, set_configured_port_name, uninstall_driver,
-    DEFAULT_DLL_FILENAME, DEFAULT_PORT_NAME,
+    install_driver, install_embedded_driver, query_driver_status, set_configured_port_name,
+    uninstall_embedded_driver, DEFAULT_PORT_NAME,
 };
 
 fn print_usage() {
@@ -14,16 +14,9 @@ fn print_usage() {
          Commands:\n\
            status                                  Show registration status, Drivers32 slot, and port name\n\
            rename <name>                           Update per-user virtual MIDI display name (no admin needed)\n\
-           install [--dll <path>] [--name <name>]  Register midistage_winmm.dll in HKLM Drivers32 (admin)\n\
-           uninstall                               Remove midistage_winmm.dll from HKLM Drivers32 (admin)"
+           install [--dll <path>] [--name <name>]  Install embedded DLL (or explicit --dll) in HKLM Drivers32\n\
+           uninstall                               Remove midistage_winmm.dll from HKLM Drivers32"
     );
-}
-
-fn default_dll_path() -> PathBuf {
-    env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(DEFAULT_DLL_FILENAME)))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DLL_FILENAME))
 }
 
 fn main() -> ExitCode {
@@ -37,8 +30,9 @@ fn main() -> ExitCode {
         "status" => {
             let status = query_driver_status();
             println!(
-                "supported_os={} registered={} slot={} port_name=\"{}\" dll={}",
+                "supported_os={} embedded_dll={} registered={} slot={} port_name=\"{}\" dll={}",
                 status.is_supported_os,
+                status.has_embedded_dll,
                 status.is_registered,
                 status.registry_slot.as_deref().unwrap_or("-"),
                 status.port_name,
@@ -63,7 +57,7 @@ fn main() -> ExitCode {
             }
         }
         "install" => {
-            let mut dll_path = default_dll_path();
+            let mut explicit_dll: Option<PathBuf> = None;
             let mut port_name = DEFAULT_PORT_NAME.to_owned();
             let mut i = 1_usize;
             while i < args.len() {
@@ -73,7 +67,7 @@ fn main() -> ExitCode {
                             eprintln!("error: --dll requires a path");
                             return ExitCode::from(2);
                         };
-                        dll_path = PathBuf::from(val);
+                        explicit_dll = Some(PathBuf::from(val));
                         i += 2;
                     }
                     "--name" => {
@@ -90,7 +84,11 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            match install_driver(&dll_path, &port_name) {
+            let install_res = match explicit_dll {
+                Some(path) => install_driver(&path, &port_name),
+                None => install_embedded_driver(Some(&port_name)),
+            };
+            match install_res {
                 Ok(status) => {
                     println!(
                         "Installed midistage_winmm in Drivers32 slot {} with display name \"{}\" ({})",
@@ -106,14 +104,14 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "uninstall" => match uninstall_driver() {
-            Ok(true) => {
+        "uninstall" => match uninstall_embedded_driver() {
+            Ok(status) if !status.is_registered => {
                 println!("Removed midistage_winmm from HKLM Drivers32");
                 ExitCode::SUCCESS
             }
-            Ok(false) => {
-                println!("midistage_winmm was not registered in HKLM Drivers32");
-                ExitCode::SUCCESS
+            Ok(_) => {
+                eprintln!("error: midistage_winmm is still registered");
+                ExitCode::FAILURE
             }
             Err(err) => {
                 eprintln!("error: {err}");

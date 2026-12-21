@@ -68,6 +68,24 @@ impl PluginState {
         })?;
         f(stage)
     }
+
+    pub fn winmm_driver_status(&self) -> WinmmDriverStatus {
+        midistage_winmm::query_driver_status()
+    }
+
+    /// Extracts the embedded pure-Rust `midistage_winmm.dll` from the host binary and registers it
+    /// in Windows `HKLM\...\Drivers32` (single native UAC prompt if not already admin).
+    pub fn install_winmm_driver(
+        &self,
+        port_name: Option<&str>,
+    ) -> Result<WinmmDriverStatus, NativeError> {
+        midistage_winmm::install_embedded_driver(port_name).map_err(NativeError::Midi)
+    }
+
+    /// Unregisters `midistage_winmm.dll` from Windows `HKLM\...\Drivers32` and cleans up the file.
+    pub fn uninstall_winmm_driver(&self) -> Result<WinmmDriverStatus, NativeError> {
+        midistage_winmm::uninstall_embedded_driver().map_err(NativeError::Midi)
+    }
 }
 
 /// Extension trait exposing `app.midistage()` to host Tauri 2 Rust code (`src-tauri/src/lib.rs`).
@@ -567,7 +585,27 @@ fn set_local_audio_muted(
 
 #[tauri::command]
 fn get_winmm_driver_status(state: State<'_, PluginState>) -> Result<WinmmDriverStatus, NativeError> {
-    state.with_stage(|stage| Ok(stage.winmm_driver_status()))
+    Ok(state.winmm_driver_status())
+}
+
+#[tauri::command]
+async fn install_winmm_driver(
+    port_name: Option<String>,
+) -> Result<WinmmDriverStatus, NativeError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        midistage_winmm::install_embedded_driver(port_name.as_deref()).map_err(NativeError::Midi)
+    })
+    .await
+    .map_err(|err| NativeError::Midi(format!("install_winmm_driver task failed: {err}")))?
+}
+
+#[tauri::command]
+async fn uninstall_winmm_driver() -> Result<WinmmDriverStatus, NativeError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        midistage_winmm::uninstall_embedded_driver().map_err(NativeError::Midi)
+    })
+    .await
+    .map_err(|err| NativeError::Midi(format!("uninstall_winmm_driver task failed: {err}")))?
 }
 
 #[tauri::command]
@@ -1213,6 +1251,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             send_midi_out,
             set_local_audio_muted,
             get_winmm_driver_status,
+            install_winmm_driver,
+            uninstall_winmm_driver,
             list_midi_input_ports,
             select_midi_input_port,
             create_virtual_midi_input,

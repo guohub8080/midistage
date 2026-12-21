@@ -303,6 +303,21 @@ impl NativeMidiStage {
         midistage_winmm::query_driver_status()
     }
 
+    /// Extracts the embedded pure-Rust `midistage_winmm.dll` from the host binary and registers it
+    /// in Windows `HKLM\...\Drivers32` (automatically prompting UAC once if not already elevated).
+    pub fn install_winmm_driver(
+        &self,
+        port_name: Option<&str>,
+    ) -> Result<WinmmDriverStatus, NativeError> {
+        midistage_winmm::install_embedded_driver(port_name).map_err(NativeError::Midi)
+    }
+
+    /// Unregisters `midistage_winmm.dll` from Windows `HKLM\...\Drivers32` and cleans up the
+    /// extracted DLL (prompting UAC once if currently registered and not already elevated).
+    pub fn uninstall_winmm_driver(&self) -> Result<WinmmDriverStatus, NativeError> {
+        midistage_winmm::uninstall_embedded_driver().map_err(NativeError::Midi)
+    }
+
     pub fn audio_status(&self) -> NativeAudioStatus {
         self.audio_status
             .lock()

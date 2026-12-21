@@ -1,7 +1,11 @@
-use std::path::Path;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use crate::protocol::{sanitize_winmm_port_name, WinmmDriverStatus, DEFAULT_PORT_NAME};
+use crate::protocol::{
+    sanitize_winmm_port_name, WinmmDriverStatus, DEFAULT_DLL_FILENAME, DEFAULT_PORT_NAME,
+};
 
 #[cfg(windows)]
 const DRIVERS32_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Drivers32";
@@ -11,6 +15,145 @@ const CONFIG_SUBKEY: &str = r"SOFTWARE\MidiStage\WinmmVirtualDriver";
 const PORT_NAME_VALUE: &str = "PortName";
 #[cfg(windows)]
 const DRIVER_FILENAME_MARKER: &str = "midistage_winmm";
+const INSTALL_DIR_NAME: &str = "MidiStage";
+const OLD_DLL_FILENAME: &str = "midistage_winmm.old.dll";
+#[cfg(all(windows, not(midistage_winmm_dll_only)))]
+const STAGED_DLL_FILENAME: &str = "midistage_winmm_setup.dll";
+#[cfg(all(windows, not(midistage_winmm_dll_only)))]
+const SETUP_RESULT_FILENAME: &str = "setup_result.txt";
+
+/// Returns the default machine-wide installation path for the extracted pure-Rust WinMM DLL
+/// (`%ProgramData%\MidiStage\midistage_winmm.dll` on Windows).
+pub fn default_installed_dll_path() -> PathBuf {
+    if let Some(pd) = env::var_os("ProgramData") {
+        if !pd.is_empty() {
+            return PathBuf::from(pd)
+                .join(INSTALL_DIR_NAME)
+                .join(DEFAULT_DLL_FILENAME);
+        }
+    }
+    if let Some(sd) = env::var_os("SystemDrive") {
+        if !sd.is_empty() {
+            return PathBuf::from(sd)
+                .join("ProgramData")
+                .join(INSTALL_DIR_NAME)
+                .join(DEFAULT_DLL_FILENAME);
+        }
+    }
+    PathBuf::from(INSTALL_DIR_NAME).join(DEFAULT_DLL_FILENAME)
+}
+
+#[cfg(windows)]
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    let trimmed = hex.trim();
+    if trimmed.len() % 2 != 0 {
+        return Err("invalid hex string length".to_owned());
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    let bytes = trimmed.as_bytes();
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        let hi = decode_hex_nibble(bytes[i])?;
+        let lo = decode_hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn decode_hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex digit byte 0x{b:02x}")),
+    }
+}
+
+/// Writes DLL bytes to `dest`, skipping unchanged files and gracefully rotating locked files so
+/// upgrading while an external DAW is open still succeeds cleanly.
+pub(crate) fn write_dll_bytes_resilient(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("embedded WinMM driver DLL bytes are empty".to_owned());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create driver directory `{}`: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    if dest.is_file() {
+        if let Ok(existing) = fs::read(dest) {
+            if existing == bytes {
+                return Ok(());
+            }
+        }
+    }
+    match fs::write(dest, bytes) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if dest.is_file() {
+                let backup = dest.with_file_name(OLD_DLL_FILENAME);
+                let _ = fs::remove_file(&backup);
+                if fs::rename(dest, &backup).is_ok() {
+                    return fs::write(dest, bytes).map_err(|err| {
+                        format!(
+                            "failed to write WinMM driver DLL to `{}` after rotating old file: {err}",
+                            dest.display()
+                        )
+                    });
+                }
+            }
+            Err(format!(
+                "failed to write WinMM driver DLL to `{}`: {first_err}",
+                dest.display()
+            ))
+        }
+    }
+}
+
+/// Copies `src_dll` into `%ProgramData%\MidiStage\midistage_winmm.dll` and registers it in
+/// `HKLM\...\Drivers32` (called either directly when already elevated or from `MidiStageInstallW`).
+#[cfg(windows)]
+pub(crate) fn copy_and_install_driver_from_file(
+    src_dll: &Path,
+    port_name: &str,
+) -> Result<WinmmDriverStatus, String> {
+    let bytes = fs::read(src_dll).map_err(|err| {
+        format!(
+            "failed to read staged WinMM driver DLL `{}`: {err}",
+            src_dll.display()
+        )
+    })?;
+    let dest = default_installed_dll_path();
+    write_dll_bytes_resilient(&dest, &bytes)?;
+    install_driver(&dest, port_name)
+}
+
+/// Removes `Drivers32` registration and performs best-effort cleanup of the installed DLL file.
+pub(crate) fn uninstall_driver_and_cleanup() -> Result<WinmmDriverStatus, String> {
+    let _ = uninstall_driver()?;
+    let dest = default_installed_dll_path();
+    let _ = fs::remove_file(&dest);
+    let _ = fs::remove_file(dest.with_file_name(OLD_DLL_FILENAME));
+    Ok(query_driver_status())
+}
 
 static PORT_NAME_OVERRIDE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -87,6 +230,7 @@ pub fn set_configured_port_name(name: &str) -> Result<String, String> {
 /// is currently registered as a user-mode WinMM driver for external DAWs (Cubase, Ableton, etc.).
 pub fn query_driver_status() -> WinmmDriverStatus {
     let port_name = read_configured_port_name();
+    let has_embedded_dll = !crate::EMBEDDED_WINMM_DLL.is_empty();
 
     #[cfg(windows)]
     {
@@ -100,6 +244,7 @@ pub fn query_driver_status() -> WinmmDriverStatus {
                 if val.to_ascii_lowercase().contains(DRIVER_FILENAME_MARKER) {
                     return WinmmDriverStatus {
                         is_supported_os: true,
+                        has_embedded_dll,
                         is_registered: true,
                         registry_slot: Some(slot),
                         dll_path: Some(val),
@@ -110,6 +255,7 @@ pub fn query_driver_status() -> WinmmDriverStatus {
         }
         WinmmDriverStatus {
             is_supported_os: true,
+            has_embedded_dll,
             is_registered: false,
             registry_slot: None,
             dll_path: None,
@@ -121,6 +267,7 @@ pub fn query_driver_status() -> WinmmDriverStatus {
     {
         WinmmDriverStatus {
             is_supported_os: false,
+            has_embedded_dll,
             is_registered: false,
             registry_slot: None,
             dll_path: None,
@@ -209,12 +356,222 @@ pub fn install_driver(dll_path: &Path, port_name: &str) -> Result<WinmmDriverSta
 
         Ok(WinmmDriverStatus {
             is_supported_os: true,
+            has_embedded_dll: !crate::EMBEDDED_WINMM_DLL.is_empty(),
             is_registered: true,
             registry_slot: Some(slot),
             dll_path: Some(clean_path),
             port_name: clean_name,
         })
     }
+}
+
+/// Extracts the embedded pure-Rust `midistage_winmm.dll` directly from the host Rust binary and
+/// registers it in `HKLM\...\Drivers32` with the chosen display name (e.g. `"museason"`).
+/// - If the host process is already elevated, installs directly in-process with zero UAC prompt.
+/// - Otherwise triggers a single native Windows UAC elevation prompt via `ShellExecuteExW("runas")`
+///   calling the DLL's own `MidiStageInstallW` export — zero external `.exe` or `.dll` files to ship.
+#[cfg(not(midistage_winmm_dll_only))]
+pub fn install_embedded_driver(port_name: Option<&str>) -> Result<WinmmDriverStatus, String> {
+    let clean_name = sanitize_winmm_port_name(port_name)?;
+
+    #[cfg(not(windows))]
+    {
+        let _ = clean_name;
+        Err("Windows WinMM user-mode driver installation is only supported on Windows".to_owned())
+    }
+
+    #[cfg(windows)]
+    {
+        if crate::EMBEDDED_WINMM_DLL.is_empty() {
+            return Err("embedded WinMM driver DLL is unavailable in this build".to_owned());
+        }
+
+        // Fast path: already running with administrator privileges (installer or elevated shell).
+        let dest = default_installed_dll_path();
+        if write_dll_bytes_resilient(&dest, crate::EMBEDDED_WINMM_DLL).is_ok() {
+            if let Ok(status) = install_driver(&dest, &clean_name) {
+                return Ok(status);
+            }
+        }
+
+        // Standard user path: extract embedded DLL to user-writable staging folder and invoke a
+        // single native UAC-elevated `rundll32.exe` call into our own `MidiStageInstallW` export.
+        let staging_dir = user_staging_dir();
+        let staged_dll = staging_dir.join(STAGED_DLL_FILENAME);
+        let result_file = staging_dir.join(SETUP_RESULT_FILENAME);
+        let _ = fs::remove_file(&result_file);
+        write_dll_bytes_resilient(&staged_dll, crate::EMBEDDED_WINMM_DLL)?;
+
+        let payload = format!(
+            "{}|{}|{}",
+            hex_encode(staged_dll.to_string_lossy().as_bytes()),
+            hex_encode(clean_name.as_bytes()),
+            hex_encode(result_file.to_string_lossy().as_bytes()),
+        );
+
+        let run_res = run_elevated_rundll32(&staged_dll, "MidiStageInstallW", &payload);
+        let feedback = fs::read_to_string(&result_file).ok();
+        let _ = fs::remove_file(&result_file);
+        let _ = fs::remove_file(&staged_dll);
+
+        run_res?;
+
+        if let Some(ref msg) = feedback {
+            if let Some(err_body) = msg.strip_prefix("ERR:") {
+                return Err(err_body.trim().to_owned());
+            }
+        }
+
+        let status = query_driver_status();
+        if status.is_registered {
+            Ok(status)
+        } else {
+            Err(format!(
+                "WinMM driver registration did not take effect ({})",
+                feedback
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown elevated helper error")
+            ))
+        }
+    }
+}
+
+/// Unregisters `midistage_winmm.dll` from `HKLM\...\Drivers32` and cleans up the installed DLL.
+/// Automatically triggers a single native Windows UAC prompt if not already elevated (skipped if
+/// the driver is not currently registered).
+#[cfg(not(midistage_winmm_dll_only))]
+pub fn uninstall_embedded_driver() -> Result<WinmmDriverStatus, String> {
+    #[cfg(not(windows))]
+    {
+        Err("Windows WinMM user-mode driver uninstall is only supported on Windows".to_owned())
+    }
+
+    #[cfg(windows)]
+    {
+        let current = query_driver_status();
+        if !current.is_registered {
+            let dest = default_installed_dll_path();
+            let _ = fs::remove_file(&dest);
+            let _ = fs::remove_file(dest.with_file_name(OLD_DLL_FILENAME));
+            return Ok(current);
+        }
+
+        // Fast path: already elevated.
+        if let Ok(status) = uninstall_driver_and_cleanup() {
+            return Ok(status);
+        }
+
+        if crate::EMBEDDED_WINMM_DLL.is_empty() {
+            return Err("embedded WinMM driver DLL is unavailable in this build".to_owned());
+        }
+
+        let staging_dir = user_staging_dir();
+        let staged_dll = staging_dir.join(STAGED_DLL_FILENAME);
+        let result_file = staging_dir.join(SETUP_RESULT_FILENAME);
+        let _ = fs::remove_file(&result_file);
+        write_dll_bytes_resilient(&staged_dll, crate::EMBEDDED_WINMM_DLL)?;
+
+        let payload = hex_encode(result_file.to_string_lossy().as_bytes());
+        let run_res = run_elevated_rundll32(&staged_dll, "MidiStageUninstallW", &payload);
+        let feedback = fs::read_to_string(&result_file).ok();
+        let _ = fs::remove_file(&result_file);
+        let _ = fs::remove_file(&staged_dll);
+
+        run_res?;
+
+        if let Some(ref msg) = feedback {
+            if let Some(err_body) = msg.strip_prefix("ERR:") {
+                return Err(err_body.trim().to_owned());
+            }
+        }
+
+        let status = query_driver_status();
+        if !status.is_registered {
+            Ok(status)
+        } else {
+            Err("WinMM driver remained registered after uninstall".to_owned())
+        }
+    }
+}
+
+#[cfg(all(windows, not(midistage_winmm_dll_only)))]
+fn user_staging_dir() -> PathBuf {
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return PathBuf::from(local).join(INSTALL_DIR_NAME);
+        }
+    }
+    env::temp_dir().join(INSTALL_DIR_NAME)
+}
+
+#[cfg(all(windows, not(midistage_winmm_dll_only)))]
+fn rundll32_path() -> PathBuf {
+    if let Some(sys_root) = env::var_os("SystemRoot") {
+        if !sys_root.is_empty() {
+            return PathBuf::from(sys_root)
+                .join("System32")
+                .join("rundll32.exe");
+        }
+    }
+    PathBuf::from("rundll32.exe")
+}
+
+#[cfg(all(windows, not(midistage_winmm_dll_only)))]
+fn run_elevated_rundll32(dll_path: &Path, export_name: &str, payload: &str) -> Result<(), String> {
+    use crate::win32_ffi::{
+        to_wide_nul, CloseHandle, GetLastError, ShellExecuteExW, ShellExecuteInfoW,
+        WaitForSingleObject, ERROR_CANCELLED, SEE_MASK_NOCLOSEPROCESS, SW_HIDE, WAIT_OBJECT_0,
+    };
+
+    let verb_w = to_wide_nul("runas");
+    let exe_w = to_wide_nul(&rundll32_path().to_string_lossy());
+    let params = format!("\"{}\",{export_name} {payload}", dll_path.display());
+    let params_w = to_wide_nul(&params);
+
+    let mut sei = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: 0,
+        lp_verb: verb_w.as_ptr(),
+        lp_file: exe_w.as_ptr(),
+        lp_parameters: params_w.as_ptr(),
+        lp_directory: std::ptr::null(),
+        n_show: SW_HIDE,
+        h_inst_app: 0,
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: 0,
+        dw_hot_key: 0,
+        h_icon_or_monitor: 0,
+        h_process: 0,
+    };
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_CANCELLED {
+            return Err("uac_cancelled: administrator permission was cancelled by user".to_owned());
+        }
+        return Err(format!(
+            "ShellExecuteExW(runas) failed with Win32 error {code}"
+        ));
+    }
+
+    if sei.h_process != 0 {
+        let wait_rc = unsafe { WaitForSingleObject(sei.h_process, 60_000) };
+        unsafe {
+            let _ = CloseHandle(sei.h_process);
+        }
+        if wait_rc != WAIT_OBJECT_0 {
+            return Err(format!(
+                "elevated WinMM driver setup helper did not finish in time (wait code {wait_rc})"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Removes any `midistage_winmm` registration from `HKLM\...\Drivers32\midi1..midi9` (requires admin).

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-uninstall-winmm-driver"
+description = "Enables the uninstall_winmm_driver command without any pre-configured scope."
+commands.allow = ["uninstall_winmm_driver"]
+
+[[permission]]
+identifier = "deny-uninstall-winmm-driver"
+description = "Denies the uninstall_winmm_driver command without any pre-configured scope."
+commands.deny = ["uninstall_winmm_driver"]

@@ -603,7 +603,91 @@ fn mid_pipe_reader_loop(
     }
 }
 
-#[cfg(test)]
+unsafe fn read_wide_cstr(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0_usize;
+    while len < 4096 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    String::from_utf16_lossy(slice)
+}
+
+fn write_setup_feedback(path_str: &str, content: &str) {
+    if !path_str.is_empty() {
+        let _ = std::fs::write(std::path::PathBuf::from(path_str), content);
+    }
+}
+
+/// Elevated `rundll32.exe` entry point invoked by `install_embedded_driver` (single UAC prompt,
+/// zero external setup `.exe` needed).
+/// Payload format: `<hex_src_dll_path>|<hex_port_name>|<hex_result_file_path>`.
+///
+/// # Safety
+/// Called by Windows `rundll32.exe` following the standard `EntryPointW` ABI.
+#[no_mangle]
+pub unsafe extern "system" fn MidiStageInstallW(
+    _hwnd: isize,
+    _hinst: isize,
+    lpsz_cmd_line: *const u16,
+    _n_cmd_show: i32,
+) {
+    let raw = read_wide_cstr(lpsz_cmd_line);
+    let mut parts = raw.trim().split('|');
+    let src_hex = parts.next().unwrap_or("");
+    let name_hex = parts.next().unwrap_or("");
+    let result_hex = parts.next().unwrap_or("");
+
+    let result_path = crate::registry_setup::hex_decode(result_hex)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+
+    let res = (|| -> Result<(), String> {
+        let src_bytes = crate::registry_setup::hex_decode(src_hex)?;
+        let src_path_str =
+            String::from_utf8(src_bytes).map_err(|_| "invalid UTF-8 source DLL path".to_owned())?;
+        let name_bytes = crate::registry_setup::hex_decode(name_hex)?;
+        let port_name =
+            String::from_utf8(name_bytes).map_err(|_| "invalid UTF-8 port name".to_owned())?;
+        let src_path = std::path::PathBuf::from(src_path_str);
+        let _ = crate::registry_setup::copy_and_install_driver_from_file(&src_path, &port_name)?;
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => write_setup_feedback(&result_path, "OK"),
+        Err(err) => write_setup_feedback(&result_path, &format!("ERR:{err}")),
+    }
+}
+
+/// Elevated `rundll32.exe` entry point invoked by `uninstall_embedded_driver`.
+/// Payload format: `<hex_result_file_path>`.
+///
+/// # Safety
+/// Called by Windows `rundll32.exe` following the standard `EntryPointW` ABI.
+#[no_mangle]
+pub unsafe extern "system" fn MidiStageUninstallW(
+    _hwnd: isize,
+    _hinst: isize,
+    lpsz_cmd_line: *const u16,
+    _n_cmd_show: i32,
+) {
+    let raw = read_wide_cstr(lpsz_cmd_line);
+    let result_path = crate::registry_setup::hex_decode(raw.trim())
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+
+    match crate::registry_setup::uninstall_driver_and_cleanup() {
+        Ok(_) => write_setup_feedback(&result_path, "OK"),
+        Err(err) => write_setup_feedback(&result_path, &format!("ERR:{err}")),
+    }
+}
+
+#[cfg(all(test, not(midistage_winmm_dll_only)))]
 mod tests {
     use super::*;
     use crate::bridge::WinmmVirtualBridge;
@@ -802,5 +886,86 @@ mod tests {
         drop(bridge);
         set_in_process_port_name_override(None).expect("clear override");
         set_driver_pipe_prefix_override(None);
+    }
+
+    #[test]
+    fn embedded_winmm_dll_loads_in_windows_and_exports_all_winmm_and_setup_symbols() {
+        use crate::registry_setup::{hex_decode, hex_encode, write_dll_bytes_resilient};
+        use crate::win32_ffi::{FreeLibrary, GetProcAddress, LoadLibraryW};
+
+        // 1. Hex payload round-trip for Chinese / space-containing display names.
+        let sample = "我的虚拟钢琴 museason";
+        let decoded = String::from_utf8(hex_decode(&hex_encode(sample.as_bytes())).expect("hex"))
+            .expect("utf8");
+        assert_eq!(decoded, sample);
+
+        // 2. Verify EMBEDDED_WINMM_DLL was compiled by build.rs and starts with PE "MZ" header.
+        let dll_bytes = crate::EMBEDDED_WINMM_DLL;
+        assert!(
+            dll_bytes.len() > 16 * 1024,
+            "embedded DLL unexpectedly small: {} bytes",
+            dll_bytes.len()
+        );
+        assert_eq!(&dll_bytes[0..2], b"MZ");
+
+        // 3. Extract to a test temp dir, load via real Win32 LoadLibraryW, and inspect all 5 exports!
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "midistage-embedded-dll-test-{}-{unique}",
+            std::process::id()
+        ));
+        let dll_path = temp_dir.join("midistage_winmm.dll");
+        write_dll_bytes_resilient(&dll_path, dll_bytes).expect("extract embedded DLL");
+        // Second write with identical bytes should be an idempotent no-op.
+        write_dll_bytes_resilient(&dll_path, dll_bytes).expect("idempotent re-extract");
+
+        let path_w = to_wide_nul(&dll_path.to_string_lossy());
+        let hmod = unsafe { LoadLibraryW(path_w.as_ptr()) };
+        assert_ne!(hmod, 0, "LoadLibraryW failed on embedded midistage_winmm.dll");
+
+        let required_exports = [
+            c"DriverProc",
+            c"modMessage",
+            c"midMessage",
+            c"MidiStageInstallW",
+            c"MidiStageUninstallW",
+        ];
+        for sym in required_exports {
+            let proc = unsafe { GetProcAddress(hmod, sym.as_ptr() as *const u8) };
+            assert!(
+                !proc.is_null(),
+                "missing export {:?} in embedded midistage_winmm.dll",
+                sym
+            );
+        }
+
+        // 4. Invoke modMessage(MODM_GETNUMDEVS) directly on the loaded embedded DLL!
+        type ModMsgFn = unsafe extern "system" fn(u32, u32, usize, usize, usize) -> u32;
+        let mod_proc = unsafe { GetProcAddress(hmod, c"modMessage".as_ptr() as *const u8) };
+        let mod_fn: ModMsgFn = unsafe { std::mem::transmute(mod_proc) };
+        let num_devs = unsafe { mod_fn(0, MODM_GETNUMDEVS, 0, 0, 0) };
+        assert_eq!(num_devs, 1);
+
+        let mut caps: MidiOutCapsW = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            mod_fn(
+                0,
+                MODM_GETDEVCAPS,
+                0,
+                std::ptr::addr_of_mut!(caps) as usize,
+                std::mem::size_of::<MidiOutCapsW>(),
+            )
+        };
+        assert_eq!(rc, MMSYSERR_NOERROR);
+        let raw_name = caps.sz_pname;
+        assert!(!from_wide_slice(&raw_name).is_empty());
+
+        unsafe {
+            assert_ne!(FreeLibrary(hmod), 0);
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

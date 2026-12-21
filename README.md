@@ -557,10 +557,10 @@ if (player.getCapabilities().midi.canCreateVirtualPorts) {
        Ok(())
    })?;
    ```
-2. **Windows 免装 `loopMIDI` 双向虚拟 MIDI 驱动（`crates/midistage-winmm-drv`，MIT / Apache-2.0）**：
-   - 纯 Rust Clean-Room 用户态 WinMM DLL（`midistage_winmm.dll`，无 `.sys` 内核驱动、免 EV 签名），经 Windows Named Pipe 与 `tauri-plugin-midistage` 双向通信；
-   - 安装包（NSIS / MSI）只需以管理员权限执行一次 `midistage-winmm-setup install --dll <path>\midistage_winmm.dll --name museason` 注册到 `Drivers32`（`midi1..midi9`），Cubase / Ableton / Studio One 即可直接看到名为 `museason` 的双向 MIDI 端口；
-   - 运行时可通过 `await player.getWinmmDriverStatus()` 检查是否已注册，日常改名无需管理员权限（写 `HKCU`）。
+2. **Windows 免装 `loopMIDI`、零外置 DLL 双向虚拟 MIDI 驱动（`crates/midistage-winmm-drv`，MIT / Apache-2.0）**：
+   - 纯 Rust Clean-Room 用户态 WinMM 驱动（无 `.sys` 内核驱动、免 EV 签名），构建期由 `build.rs` 自动编译并直接**内嵌进宿主 Rust 二进制**（无需额外分发散落 `.dll` 或独立安装 `.exe`）；
+   - 应用内一键安装/卸载（前端 `await player.installWinmmDriver({ portName: "museason" })` / `uninstallWinmmDriver()`，或 Rust `app.midistage().install_winmm_driver(Some("museason"))`）：首次安装自动释放到 `%ProgramData%\MidiStage\midistage_winmm.dll` 并弹一次系统 UAC 注册到 `Drivers32`（`midi1..midi9`），注册后 Cubase / Ableton / Studio One 即可看到名为 `museason` 的双向 MIDI 端口，日常收发与改名（写 `HKCU`）均无需管理员权限；
+   - 运行时可通过 `await player.getWinmmDriverStatus()` 检查 `isSupportedOs` / `hasEmbeddedDll` / `isRegistered`。
 
 ---
 

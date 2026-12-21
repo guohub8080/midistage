@@ -518,6 +518,8 @@ export interface MidiCapabilityReport extends CapabilityChannelReport<MidiBacken
 export interface WinmmDriverStatus {
   /** `true` on Windows desktop, `false` on macOS/Linux/mobile/Web. */
   isSupportedOs: boolean
+  /** `true` when the pure-Rust `midistage_winmm.dll` is embedded inside the host Rust binary. */
+  hasEmbeddedDll: boolean
   /** `true` when `midistage_winmm.dll` is registered in `HKLM\\...\\Drivers32\\midi1..midi9`. */
   isRegistered: boolean
   /** Occupied `Drivers32` slot (e.g. `"midi1"`) when registered. */
@@ -526,6 +528,11 @@ export interface WinmmDriverStatus {
   dllPath?: string | null
   /** Current virtual MIDI display name shown in external Windows DAWs (e.g. `"museason"`). */
   portName: string
+}
+
+export interface InstallWinmmDriverOptions {
+  /** Virtual MIDI display name shown in external Windows DAWs (e.g. `"museason"`). */
+  portName?: string
 }
 
 export interface CapabilityReport {
@@ -819,6 +826,16 @@ export interface PlayerClient {
   requestMidiAccess: () => Promise<MidiPermissionResult>
   /** Inspects Windows user-mode WinMM virtual MIDI driver (`midistage_winmm.dll`) registration status. */
   getWinmmDriverStatus: () => Promise<WinmmDriverStatus>
+  /**
+   * One-click in-app install of the embedded pure-Rust Windows WinMM virtual MIDI driver (zero loose DLLs).
+   * Prompts Windows UAC once if the host app is not already elevated.
+   */
+  installWinmmDriver: (options?: InstallWinmmDriverOptions) => Promise<WinmmDriverStatus>
+  /**
+   * One-click in-app uninstall of the Windows WinMM virtual MIDI driver and cleanup of the extracted DLL.
+   * Prompts Windows UAC once if currently registered and not already elevated.
+   */
+  uninstallWinmmDriver: () => Promise<WinmmDriverStatus>
   listMidiPorts: () => Promise<MidiOutputPortInfo[]>
   selectMidiPort: (target?: string | SelectMidiOutputOptions) => Promise<void>
   createVirtualMidiOutput: (options?: VirtualMidiOutputOptions) => Promise<VirtualMidiPortInfo>

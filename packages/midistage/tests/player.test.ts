@@ -1708,9 +1708,31 @@ describe("midistage runtime and capability fallback", () => {
       if (cmd === "plugin:midistage|get_winmm_driver_status") {
         return {
           isSupportedOs: true,
+          hasEmbeddedDll: true,
+          isRegistered: false,
+          registrySlot: null,
+          dllPath: null,
+          portName: "MidiStage",
+        }
+      }
+      if (cmd === "plugin:midistage|install_winmm_driver") {
+        const payload = args as { portName?: string }
+        return {
+          isSupportedOs: true,
+          hasEmbeddedDll: true,
           isRegistered: true,
           registrySlot: "midi1",
-          dllPath: "C:\\Program Files\\museason\\midistage_winmm.dll",
+          dllPath: "C:\\ProgramData\\MidiStage\\midistage_winmm.dll",
+          portName: defaultTo(payload.portName, "MidiStage"),
+        }
+      }
+      if (cmd === "plugin:midistage|uninstall_winmm_driver") {
+        return {
+          isSupportedOs: true,
+          hasEmbeddedDll: true,
+          isRegistered: false,
+          registrySlot: null,
+          dllPath: null,
           portName: "museason",
         }
       }
@@ -1748,8 +1770,15 @@ describe("midistage runtime and capability fallback", () => {
       const player = await createPlayer()
       const winmm = await player.getWinmmDriverStatus()
       expect(winmm.isSupportedOs).toBe(true)
-      expect(winmm.isRegistered).toBe(true)
-      expect(winmm.portName).toBe("museason")
+      expect(winmm.hasEmbeddedDll).toBe(true)
+      expect(winmm.isRegistered).toBe(false)
+
+      const installed = await player.installWinmmDriver({ portName: "museason" })
+      expect(installed.isRegistered).toBe(true)
+      expect(installed.portName).toBe("museason")
+
+      const uninstalled = await player.uninstallWinmmDriver()
+      expect(uninstalled.isRegistered).toBe(false)
 
       const vIn = await player.createVirtualMidiInput({
         name: "museason",
@@ -1819,7 +1848,14 @@ describe("midistage runtime and capability fallback", () => {
       const webPlayer = await createWebPlayer()
       const webWinmm = await webPlayer.getWinmmDriverStatus()
       expect(webWinmm.isSupportedOs).toBe(false)
+      expect(webWinmm.hasEmbeddedDll).toBe(false)
       expect(webWinmm.isRegistered).toBe(false)
+      await expect(webPlayer.installWinmmDriver({ portName: "museason" })).rejects.toThrow(
+        "winmm_driver_requires_tauri_windows",
+      )
+      await expect(webPlayer.uninstallWinmmDriver()).rejects.toThrow(
+        "winmm_driver_requires_tauri_windows",
+      )
 
       await webPlayer.setLocalAudioMuted(true)
       await webPlayer.selectMidiPort("web-out-thru")

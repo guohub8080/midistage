@@ -6,6 +6,34 @@ use std::ffi::c_void;
 pub const INVALID_HANDLE_VALUE: isize = -1;
 pub const ERROR_PIPE_CONNECTED: u32 = 535;
 pub const ERROR_SUCCESS: u32 = 0;
+pub const ERROR_CANCELLED: u32 = 1223;
+pub const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+pub const SW_HIDE: i32 = 0;
+pub const WAIT_OBJECT_0: u32 = 0;
+
+#[repr(C)]
+pub struct ShellExecuteInfoW {
+    pub cb_size: u32,
+    pub f_mask: u32,
+    pub hwnd: isize,
+    pub lp_verb: *const u16,
+    pub lp_file: *const u16,
+    pub lp_parameters: *const u16,
+    pub lp_directory: *const u16,
+    pub n_show: i32,
+    pub h_inst_app: isize,
+    pub lp_id_list: *mut c_void,
+    pub lp_class: *const u16,
+    pub hkey_class: isize,
+    pub dw_hot_key: u32,
+    pub h_icon_or_monitor: isize,
+    pub h_process: isize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ShellExecuteInfoW>() == 112);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<ShellExecuteInfoW>() == 60);
 
 pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -263,8 +291,18 @@ extern "system" {
 
     pub fn FlushFileBuffers(h_file: isize) -> i32;
     pub fn CancelIoEx(h_file: isize, lp_overlapped: *const c_void) -> i32;
+    pub fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
     pub fn CloseHandle(h_object: isize) -> i32;
     pub fn GetLastError() -> u32;
+    pub fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+    pub fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
+    pub fn FreeLibrary(h_lib_module: isize) -> i32;
+}
+
+#[cfg(not(midistage_winmm_dll_only))]
+#[link(name = "shell32")]
+extern "system" {
+    pub fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
 }
 
 #[link(name = "winmm")]
