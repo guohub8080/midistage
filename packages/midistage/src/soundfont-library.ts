@@ -7,7 +7,9 @@ import { createDefaultSoundBankCache } from "./soundbank-cache.js"
 import type { SoundBankCache } from "./soundbank-cache.js"
 import type {
   LayeredSoundAssetManifestInput,
+  NativeManifestResolver,
   SoundAssetManifest,
+  SoundAssetManifestAttempt,
   SoundAssetManifestEntry,
   SoundAssetManifestLoadInput,
   SoundAssetOfflineEntryStatus,
@@ -31,6 +33,12 @@ export interface SoundFontLibraryOptions {
    * so relative paths inside standalone / remote books resolve cleanly without hardcoding book baseUrl.
    */
   resolveAssetUrl?: AssetUrlResolver
+  /**
+   * Optional native manifest resolver injected by `midistage/tauri` so `tauriLocal` bundles resolve
+   * cross-platform in Rust (`tauri::path::BaseDirectory` + `std::path`) with zero `@tauri-apps/*`
+   * dependency in `midistage/web`.
+   */
+  resolveNativeManifest?: NativeManifestResolver
   /**
    * Verify SHA-256 digest on every `resolveBytes()` call when a source declares `sha256` (default `false`;
    * `preload()` independently verifies SHA-256 by default via `shouldVerifySha256: true`).
@@ -110,7 +118,9 @@ function isLayeredManifestInput(
     return false
   }
   return (
+    has(input, "tauriLocal") ||
     has(input, "localManifestUrl") ||
+    has(input, "webLocalManifestUrl") ||
     has(input, "localManifest") ||
     has(input, "fallbackManifestUrls")
   )
@@ -271,6 +281,7 @@ export class SoundFontLibrary {
   readonly #cache: SoundBankCache | undefined
   readonly #fetcher: typeof fetch | undefined
   readonly #resolveAssetUrl: AssetUrlResolver | undefined
+  #resolveNativeManifest: NativeManifestResolver | undefined
   readonly #shouldVerifySha256: boolean
   readonly #inflight = new Map<string, Promise<ResolvedBytesResult>>()
   #cacheHits = 0
@@ -284,11 +295,20 @@ export class SoundFontLibrary {
       : void 0
     this.#fetcher = options?.fetcher
     this.#resolveAssetUrl = options?.resolveAssetUrl
+    this.#resolveNativeManifest = options?.resolveNativeManifest
     this.#shouldVerifySha256 = defaultTo(options?.shouldVerifySha256, false)
 
     if (isNotNil(options?.sources)) {
       this.register(options.sources)
     }
+  }
+
+  /**
+   * Attaches a native manifest resolver (used internally by `createTauriPlayer` so shared
+   * libraries created before `createPlayer()` seamlessly use Rust `BaseDirectory` resolution).
+   */
+  setNativeManifestResolver(resolver?: NativeManifestResolver): void {
+    this.#resolveNativeManifest = resolver
   }
 
   register(input: SoundFontSource | readonly SoundFontSource[]): void {
@@ -391,12 +411,7 @@ export class SoundFontLibrary {
   async #loadLayeredManifests(
     input: LayeredSoundAssetManifestInput,
   ): Promise<SoundFontSource[]> {
-    const reportAttempt = (attempt: {
-      url: string
-      isLocal: boolean
-      isOk: boolean
-      reason?: string
-    }): void => {
+    const reportAttempt = (attempt: SoundAssetManifestAttempt): void => {
       if (isFunction(input.onManifestAttempt)) {
         input.onManifestAttempt(attempt)
       }
@@ -408,49 +423,184 @@ export class SoundFontLibrary {
     let hasFallbackLoaded = false
     const errors: string[] = []
 
-    // 1. Local-first: register statically bundled offline manifest (0 ms offline hit).
+    const mergeLowerPrioritySource = (incoming: SoundFontSource): void => {
+      if (localIds.has(incoming.id)) {
+        const existingLocal = this.#sources.get(incoming.id)
+        if (isNotNil(existingLocal)) {
+          const primaryStr = isNotNil(existingLocal.url)
+            ? existingLocal.url instanceof URL
+              ? existingLocal.url.toString()
+              : existingLocal.url
+            : void 0
+          const incomingUrlStr = isNotNil(incoming.url)
+            ? incoming.url instanceof URL
+              ? incoming.url.toString()
+              : incoming.url
+            : void 0
+          const additions: string[] = []
+          if (isNotNil(incomingUrlStr)) {
+            additions.push(incomingUrlStr)
+          }
+          if (isNotNil(incoming.fallbackUrls)) {
+            for (const fb of incoming.fallbackUrls) {
+              additions.push(fb instanceof URL ? fb.toString() : fb)
+            }
+          }
+          // If the higher-priority native entry only has `filePath` and no HTTP `url` yet,
+          // promote incoming URL to `url` (so fallback if filePath fails works cleanly) and keep extras in `fallbackUrls`.
+          const nextPrimary = isNotNil(primaryStr) ? primaryStr : incomingUrlStr
+          const nextFallbacks = appendUniqueUrls({
+            primary: nextPrimary,
+            existing: existingLocal.fallbackUrls,
+            additions,
+          })
+          const mergedLocal: SoundFontSource = {
+            ...existingLocal,
+            url: nextPrimary,
+            fallbackUrls: nextFallbacks,
+          }
+          this.register(mergedLocal)
+          mergedById.set(mergedLocal.id, mergedLocal)
+        }
+        return
+      }
+      this.register(incoming)
+      mergedById.set(incoming.id, incoming)
+    }
+
+    // 1. Tauri 2 native offline bundle (ONLY when running on Tauri native runtime with resolver).
+    //    In pure Web browsers, `tauriLocal` is skipped cleanly without touching any Tauri APIs.
+    if (isNotNil(input.tauriLocal) && isFunction(this.#resolveNativeManifest)) {
+      const baseDir = defaultTo(input.tauriLocal.baseDir, "resource")
+      const labelUrl = `tauri://${baseDir}/${input.tauriLocal.manifestPath}`
+      try {
+        const nativeResolved = await this.#resolveNativeManifest({
+          baseDir,
+          manifestPath: input.tauriLocal.manifestPath,
+        })
+        const parsed = parseManifestObject(nativeResolved.manifest)
+        const resolvedFiles = nativeResolved.resolvedFiles
+        let nativeCount = 0
+        for (const entry of parsed.entries) {
+          const id = entry.id.trim()
+          if (id.length === 0 || !has(resolvedFiles, id)) {
+            continue
+          }
+          const nativePath = resolvedFiles[id]
+          if (!isString(nativePath) || nativePath.length === 0) {
+            continue
+          }
+          const nativeSource: SoundFontSource = {
+            id,
+            kind: entry.kind,
+            filePath: nativePath,
+            isBundledLocal: true,
+            sha256: entry.sha256,
+            sizeBytes: entry.sizeBytes,
+            label: entry.label,
+            isRequired: entry.isRequired,
+            shouldPersistCache: false,
+            sampleConfig: entry.sampleConfig,
+            sampleFormat: entry.sampleFormat,
+            shouldReplace: entry.shouldReplace,
+          }
+          this.register(nativeSource)
+          localIds.add(nativeSource.id)
+          mergedById.set(nativeSource.id, nativeSource)
+          nativeCount += 1
+        }
+        if (nativeCount > 0) {
+          hasLocalLoaded = true
+        }
+        reportAttempt({
+          url: nativeResolved.manifestPath,
+          isLocal: true,
+          origin: "tauri-native",
+          isOk: true,
+        })
+      } catch (error: unknown) {
+        const reason = toErrorMessage(error)
+        errors.push(`tauri-native (${labelUrl}): ${reason}`)
+        reportAttempt({
+          url: labelUrl,
+          isLocal: true,
+          origin: "tauri-native",
+          isOk: false,
+          reason,
+        })
+      }
+    }
+
+    // 2. Web / WebView static offline bundle (`localManifest`, `webLocalManifestUrl`, or `localManifestUrl`).
+    const webLocalUrl = defaultTo(input.webLocalManifestUrl, input.localManifestUrl)
     if (isNotNil(input.localManifest)) {
-      const sources = this.registerManifest({
-        manifest: input.localManifest,
-        baseUrl: input.localBaseUrl,
-        isBundledLocal: true,
-      })
-      for (const src of sources) {
-        localIds.add(src.id)
-        mergedById.set(src.id, src)
+      const parsed = parseManifestObject(input.localManifest)
+      const effectiveBase = defaultTo(parsed.baseUrl, input.localBaseUrl)
+      for (const entry of parsed.entries) {
+        const webSrc = entryToSource({
+          entry,
+          baseUrl: effectiveBase,
+          isBundledLocal: true,
+        })
+        if (localIds.has(webSrc.id)) {
+          mergeLowerPrioritySource(webSrc)
+        } else {
+          this.register(webSrc)
+          localIds.add(webSrc.id)
+          mergedById.set(webSrc.id, webSrc)
+        }
       }
       hasLocalLoaded = true
       reportAttempt({
         url: defaultTo(input.localBaseUrl, "inline-local-manifest"),
         isLocal: true,
+        origin: "web-local",
         isOk: true,
       })
-    } else if (isNotNil(input.localManifestUrl)) {
-      const localUrlStr = input.localManifestUrl instanceof URL
-        ? input.localManifestUrl.toString()
-        : input.localManifestUrl
+    } else if (isNotNil(webLocalUrl)) {
+      const localUrlStr = webLocalUrl instanceof URL ? webLocalUrl.toString() : webLocalUrl
       try {
-        const fetchedLocal = await this.#fetchSingleManifest(input.localManifestUrl)
-        const sources = this.registerManifest({
-          manifest: fetchedLocal.manifest,
-          baseUrl: defaultTo(input.localBaseUrl, fetchedLocal.defaultBaseUrl),
-          isBundledLocal: true,
-        })
-        for (const src of sources) {
-          localIds.add(src.id)
-          mergedById.set(src.id, src)
+        const fetchedLocal = await this.#fetchSingleManifest(webLocalUrl)
+        const effectiveBase = defaultTo(
+          fetchedLocal.manifest.baseUrl,
+          defaultTo(input.localBaseUrl, fetchedLocal.defaultBaseUrl),
+        )
+        for (const entry of fetchedLocal.manifest.entries) {
+          const webSrc = entryToSource({
+            entry,
+            baseUrl: effectiveBase,
+            isBundledLocal: true,
+          })
+          if (localIds.has(webSrc.id)) {
+            mergeLowerPrioritySource(webSrc)
+          } else {
+            this.register(webSrc)
+            localIds.add(webSrc.id)
+            mergedById.set(webSrc.id, webSrc)
+          }
         }
         hasLocalLoaded = true
-        reportAttempt({ url: fetchedLocal.effectiveUrl, isLocal: true, isOk: true })
+        reportAttempt({
+          url: fetchedLocal.effectiveUrl,
+          isLocal: true,
+          origin: "web-local",
+          isOk: true,
+        })
       } catch (error: unknown) {
         const reason = toErrorMessage(error)
-        errors.push(`local (${localUrlStr}): ${reason}`)
-        reportAttempt({ url: localUrlStr, isLocal: true, isOk: false, reason })
+        errors.push(`web-local (${localUrlStr}): ${reason}`)
+        reportAttempt({
+          url: localUrlStr,
+          isLocal: true,
+          origin: "web-local",
+          isOk: false,
+          reason,
+        })
       }
     }
 
-    // 2. Fallback CDN mirrors: pick first healthy mirror, merge unbundled entries, and attach
-    //    CDN fallback URLs onto already-registered local entries so local corruption also recovers.
+    // 3. Fallback CDN mirrors: pick first healthy mirror, merge unbundled entries, and attach
+    //    CDN fallback URLs onto already-registered local entries so local missing/corruption recovers.
     const fallbackUrls = defaultTo(input.fallbackManifestUrls, [])
     for (let idx = 0; idx < fallbackUrls.length; idx += 1) {
       const mirrorInput = fallbackUrls[idx]
@@ -471,50 +621,26 @@ export class SoundFontLibrary {
             baseUrl: effectiveBase,
             fallbackBaseUrls: remainingMirrorBases,
           })
-          if (localIds.has(remoteSource.id)) {
-            const existingLocal = this.#sources.get(remoteSource.id)
-            if (isNotNil(existingLocal)) {
-              const primaryStr = isNotNil(existingLocal.url)
-                ? existingLocal.url instanceof URL
-                  ? existingLocal.url.toString()
-                  : existingLocal.url
-                : void 0
-              const additions: string[] = []
-              if (isNotNil(remoteSource.url)) {
-                additions.push(
-                  remoteSource.url instanceof URL
-                    ? remoteSource.url.toString()
-                    : remoteSource.url,
-                )
-              }
-              if (isNotNil(remoteSource.fallbackUrls)) {
-                for (const fb of remoteSource.fallbackUrls) {
-                  additions.push(fb instanceof URL ? fb.toString() : fb)
-                }
-              }
-              const mergedLocal: SoundFontSource = {
-                ...existingLocal,
-                fallbackUrls: appendUniqueUrls({
-                  primary: primaryStr,
-                  existing: existingLocal.fallbackUrls,
-                  additions,
-                }),
-              }
-              this.register(mergedLocal)
-              mergedById.set(mergedLocal.id, mergedLocal)
-            }
-          } else {
-            this.register(remoteSource)
-            mergedById.set(remoteSource.id, remoteSource)
-          }
+          mergeLowerPrioritySource(remoteSource)
         }
         hasFallbackLoaded = true
-        reportAttempt({ url: fetchedMirror.effectiveUrl, isLocal: false, isOk: true })
+        reportAttempt({
+          url: fetchedMirror.effectiveUrl,
+          isLocal: false,
+          origin: "cdn",
+          isOk: true,
+        })
         break
       } catch (error: unknown) {
         const reason = toErrorMessage(error)
         errors.push(`fallback (${mirrorStr}): ${reason}`)
-        reportAttempt({ url: mirrorStr, isLocal: false, isOk: false, reason })
+        reportAttempt({
+          url: mirrorStr,
+          isLocal: false,
+          origin: "cdn",
+          isOk: false,
+          reason,
+        })
       }
     }
 

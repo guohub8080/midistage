@@ -24,6 +24,9 @@ Default permissions for midistage native audio, hardware MIDI, and SoundFont/Sam
 - `allow-get-slot-stats`
 - `allow-register-soundfont-bytes`
 - `allow-register-soundfont-file`
+- `allow-resolve-soundfont-manifest`
+- `allow-register-soundfont-resource`
+- `allow-load-soundfont-slot-file`
 - `allow-register-sample-wav`
 - `allow-register-sample-pcm`
 - `allow-has-soundfont`
@@ -471,6 +474,32 @@ Denies the load_soundfont_slot command without any pre-configured scope.
 <tr>
 <td>
 
+`midistage:allow-load-soundfont-slot-file`
+
+</td>
+<td>
+
+Enables the load_soundfont_slot_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-load-soundfont-slot-file`
+
+</td>
+<td>
+
+Denies the load_soundfont_slot_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `midistage:allow-pause`
 
 </td>
@@ -620,6 +649,58 @@ Enables the register_soundfont_file command without any pre-configured scope.
 <td>
 
 Denies the register_soundfont_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-register-soundfont-resource`
+
+</td>
+<td>
+
+Enables the register_soundfont_resource command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-register-soundfont-resource`
+
+</td>
+<td>
+
+Denies the register_soundfont_resource command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:allow-resolve-soundfont-manifest`
+
+</td>
+<td>
+
+Enables the resolve_soundfont_manifest command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`midistage:deny-resolve-soundfont-manifest`
+
+</td>
+<td>
+
+Denies the resolve_soundfont_manifest command without any pre-configured scope.
 
 </td>
 </tr>

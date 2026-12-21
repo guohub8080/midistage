@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use midistage_core::{
@@ -6,10 +8,11 @@ use midistage_core::{
     SlotMemoryStats,
 };
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::{InvokeBody, Request};
+use tauri::path::BaseDirectory;
 use tauri::plugin::{Builder, TauriPlugin};
-use tauri::{Manager, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::error::{NativeAudioStatus, NativeError, NativeMidiPortInfo, NativeMidiStatus};
 use crate::native_audio::NativeMidiStage;
@@ -252,6 +255,192 @@ struct JsonNamedSamplePcmPayload {
     config: Option<SampleZoneConfig>,
     #[serde(default)]
     should_replace: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NativeAssetBaseDir {
+    Resource,
+    AppData,
+    AppLocalData,
+    AppCache,
+    Absolute,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedNativeManifest {
+    pub manifest_path: String,
+    pub base_dir: String,
+    pub manifest: serde_json::Value,
+    pub resolved_files: BTreeMap<String, String>,
+}
+
+/// Safely joins a manifest's relative path (accepting `/` or `\` separators) onto a host `Path`
+/// using Rust's `std::path::PathBuf`, rejecting path traversal (`..`), drive prefixes, root dirs,
+/// and NUL bytes so path resolution stays 100% cross-platform across Windows, macOS, Linux, iOS, and Android.
+fn join_safe_relative_path(base: &Path, raw_rel: &str) -> Result<PathBuf, NativeError> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty() {
+        return Err(NativeError::Audio(
+            "relative asset path must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.bytes().any(|b| b == 0) {
+        return Err(NativeError::Audio(
+            "relative asset path must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(NativeError::Audio(format!(
+            "expected relative asset path, got rooted path: {trimmed}"
+        )));
+    }
+    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        return Err(NativeError::Audio(format!(
+            "expected relative asset path, got drive-prefixed path: {trimmed}"
+        )));
+    }
+
+    let mut resolved = base.to_path_buf();
+    let mut pushed_any = false;
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(NativeError::Audio(format!(
+                "path traversal (`..`) is forbidden in relative asset path: {trimmed}"
+            )));
+        }
+        let seg_path = Path::new(segment);
+        let mut comps = seg_path.components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(normal)), None) => {
+                resolved.push(normal);
+                pushed_any = true;
+            }
+            _ => {
+                return Err(NativeError::Audio(format!(
+                    "invalid path component `{segment}` in relative asset path: {trimmed}"
+                )));
+            }
+        }
+    }
+
+    if !pushed_any {
+        return Err(NativeError::Audio(format!(
+            "relative asset path resolved to empty path: {trimmed}"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn resolve_base_directory_path<R: Runtime>(
+    app: &AppHandle<R>,
+    base_dir: NativeAssetBaseDir,
+) -> Result<Option<PathBuf>, NativeError> {
+    let tauri_base = match base_dir {
+        NativeAssetBaseDir::Resource => BaseDirectory::Resource,
+        NativeAssetBaseDir::AppData => BaseDirectory::AppData,
+        NativeAssetBaseDir::AppLocalData => BaseDirectory::AppLocalData,
+        NativeAssetBaseDir::AppCache => BaseDirectory::AppCache,
+        NativeAssetBaseDir::Absolute => return Ok(None),
+    };
+    let resolved = app
+        .path()
+        .resolve("", tauri_base)
+        .map_err(|err| NativeError::Audio(format!("failed to resolve Tauri base directory: {err}")))?;
+    Ok(Some(resolved))
+}
+
+fn base_dir_label(base_dir: NativeAssetBaseDir) -> &'static str {
+    match base_dir {
+        NativeAssetBaseDir::Resource => "resource",
+        NativeAssetBaseDir::AppData => "appData",
+        NativeAssetBaseDir::AppLocalData => "appLocalData",
+        NativeAssetBaseDir::AppCache => "appCache",
+        NativeAssetBaseDir::Absolute => "absolute",
+    }
+}
+
+fn resolve_native_manifest_on_disk(
+    base_root: Option<&Path>,
+    base_dir_name: &str,
+    manifest_path_str: &str,
+) -> Result<ResolvedNativeManifest, NativeError> {
+    let manifest_path = match base_root {
+        Some(root) => join_safe_relative_path(root, manifest_path_str)?,
+        None => {
+            let trimmed = manifest_path_str.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0) {
+                return Err(NativeError::Audio(
+                    "absolute manifestPath must be a non-empty valid path".to_owned(),
+                ));
+            }
+            PathBuf::from(trimmed)
+        }
+    };
+
+    let raw_json = fs::read_to_string(&manifest_path).map_err(|err| {
+        NativeError::Audio(format!(
+            "failed to read local SoundAssetManifest `{}`: {err}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: serde_json::Value = serde_json::from_str(&raw_json).map_err(|err| {
+        NativeError::Audio(format!(
+            "invalid JSON in local SoundAssetManifest `{}`: {err}",
+            manifest_path.display()
+        ))
+    })?;
+
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut resolved_files = BTreeMap::new();
+
+    if let Some(entries) = manifest.get("entries").and_then(serde_json::Value::as_array) {
+        for entry in entries {
+            let Some(id) = entry
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let rel_loc = entry
+                .get("file")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| entry.get("url").and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(rel_loc) = rel_loc else {
+                continue;
+            };
+            // Skip absolute HTTP/HTTPS/blob/data URLs inside a mixed manifest.
+            let lower = rel_loc.to_ascii_lowercase();
+            if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("blob:")
+                || lower.starts_with("data:")
+            {
+                continue;
+            }
+            if let Ok(candidate) = join_safe_relative_path(manifest_dir, rel_loc) {
+                if candidate.is_file() {
+                    resolved_files
+                        .insert(id.to_owned(), candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    Ok(ResolvedNativeManifest {
+        manifest_path: manifest_path.to_string_lossy().into_owned(),
+        base_dir: base_dir_name.to_owned(),
+        manifest,
+        resolved_files,
+    })
 }
 
 fn extract_raw_or_json_bytes(request: &Request<'_>) -> Result<Vec<u8>, NativeError> {
@@ -536,6 +725,62 @@ fn register_soundfont_file(
 }
 
 #[tauri::command]
+fn resolve_soundfont_manifest<R: Runtime>(
+    app: AppHandle<R>,
+    base_dir: Option<NativeAssetBaseDir>,
+    manifest_path: String,
+) -> Result<ResolvedNativeManifest, NativeError> {
+    let resolved_base_dir = base_dir.unwrap_or(NativeAssetBaseDir::Resource);
+    let base_root = resolve_base_directory_path(&app, resolved_base_dir)?;
+    resolve_native_manifest_on_disk(
+        base_root.as_deref(),
+        base_dir_label(resolved_base_dir),
+        &manifest_path,
+    )
+}
+
+#[tauri::command]
+fn register_soundfont_resource<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, PluginState>,
+    id: String,
+    base_dir: Option<NativeAssetBaseDir>,
+    rel_path: String,
+) -> Result<RegisteredSoundFontInfo, NativeError> {
+    let resolved_base_dir = base_dir.unwrap_or(NativeAssetBaseDir::Resource);
+    let full_path = match resolve_base_directory_path(&app, resolved_base_dir)? {
+        Some(root) => join_safe_relative_path(&root, &rel_path)?,
+        None => {
+            let trimmed = rel_path.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0) {
+                return Err(NativeError::Audio(
+                    "absolute relPath must be a non-empty valid path".to_owned(),
+                ));
+            }
+            PathBuf::from(trimmed)
+        }
+    };
+    state.with_stage(|stage| stage.register_soundfont_file(id, &full_path))
+}
+
+#[tauri::command]
+fn load_soundfont_slot_file(
+    state: State<'_, PluginState>,
+    bank: u16,
+    program: u8,
+    file_path: String,
+) -> Result<(), NativeError> {
+    let path = PathBuf::from(&file_path);
+    let bytes = fs::read(&path).map_err(|err| {
+        NativeError::Audio(format!(
+            "failed to read SoundFont slot file `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    state.with_stage(|stage| stage.load_soundfont_slot(bank, program, bytes))
+}
+
+#[tauri::command]
 fn register_sample_wav(
     state: State<'_, PluginState>,
     request: Request<'_>,
@@ -733,6 +978,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             get_slot_stats,
             register_soundfont_bytes,
             register_soundfont_file,
+            resolve_soundfont_manifest,
+            register_soundfont_resource,
+            load_soundfont_slot_file,
             register_sample_wav,
             register_sample_pcm,
             has_soundfont,
@@ -781,5 +1029,66 @@ mod tests {
         let decoded = decode_pcm_i16_le(&raw).expect("valid i16 LE stream");
         assert_eq!(decoded, samples);
         assert!(decode_pcm_i16_le(&[0, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn joins_manifest_paths_with_stdlib_and_blocks_traversal() {
+        let base = PathBuf::from("app_resources").join("soundfonts");
+        let joined_posix = join_safe_relative_path(&base, "banks/piano/bank000-prog000.sf3")
+            .expect("valid POSIX relative path");
+        assert_eq!(
+            joined_posix,
+            base.join("banks").join("piano").join("bank000-prog000.sf3")
+        );
+
+        let joined_win = join_safe_relative_path(&base, r"banks\erhu\erhu.sf3")
+            .expect("valid Windows-separator relative path");
+        assert_eq!(joined_win, base.join("banks").join("erhu").join("erhu.sf3"));
+
+        assert!(join_safe_relative_path(&base, "../secret.sf3").is_err());
+        assert!(join_safe_relative_path(&base, "banks/../../secret.sf3").is_err());
+        assert!(join_safe_relative_path(&base, "/etc/passwd").is_err());
+        assert!(join_safe_relative_path(&base, r"C:\Windows\win.ini").is_err());
+        assert!(join_safe_relative_path(&base, "bad\0name.sf3").is_err());
+    }
+
+    #[test]
+    fn resolves_local_manifest_on_disk_cross_platform() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "midistage-native-manifest-{}-{unique}",
+            std::process::id()
+        ));
+        let slice_dir = root.join("soundfonts").join("banks").join("erhu");
+        fs::create_dir_all(&slice_dir).expect("create test slice dir");
+        let slice_file = slice_dir.join("erhu.sf3");
+        fs::write(&slice_file, b"RIFFdemo").expect("write dummy slice");
+
+        let manifest_path = root.join("soundfonts").join("soundfonts.json");
+        let manifest_json = r#"{
+          "version": 1,
+          "entries": [
+            { "id": "expub/erhu/0-0-erhu", "file": "banks/erhu/erhu.sf3" },
+            { "id": "expub/missing/0-0-missing", "file": "banks/missing/missing.sf3" },
+            { "id": "expub/remote/0-0-remote", "url": "https://cdn.example/remote.sf3" }
+          ]
+        }"#;
+        fs::write(&manifest_path, manifest_json).expect("write manifest");
+
+        let resolved =
+            resolve_native_manifest_on_disk(Some(&root), "resource", "soundfonts/soundfonts.json")
+                .expect("resolve native manifest");
+        assert_eq!(resolved.base_dir, "resource");
+        assert_eq!(
+            resolved.resolved_files.get("expub/erhu/0-0-erhu"),
+            Some(&slice_file.to_string_lossy().into_owned())
+        );
+        assert!(!resolved.resolved_files.contains_key("expub/missing/0-0-missing"));
+        assert!(!resolved.resolved_files.contains_key("expub/remote/0-0-remote"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

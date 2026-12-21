@@ -18,6 +18,7 @@ import type {
   PlaybackScore,
   SoundAssetPreloadProgress,
   SoundFontSlotTarget,
+  TauriInvokeFn,
   TauriInvokeOptions,
 } from "../src/types.js"
 
@@ -857,6 +858,163 @@ describe("midistage runtime and capability fallback", () => {
     })
     expect(mounted.length).toBe(1)
     expect(Array.from(mounted[0]!.bytes)).toEqual([10, 11, 12])
+  })
+
+  it("auto-routes Tauri bundle.resources (zero-copy filePath) vs Web localManifestUrl cleanly", async () => {
+    const pianoBytes = new Uint8Array([9, 8, 7, 6])
+    const erhuBytes = new Uint8Array([4, 3, 2, 1])
+    const webFetched: string[] = []
+    const tauriCalls: Array<{ cmd: string; args: unknown }> = []
+    let shouldFailNativeFile = false
+
+    const mockFetch = (async (input: string | URL) => {
+      const url = input instanceof URL ? input.toString() : input
+      webFetched.push(url)
+      if (url === "/soundfonts/soundfonts.json") {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            entries: [
+              { id: "expub/erhu/0-0-erhu", kind: "sf2", file: "banks/erhu/erhu.sf3" },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === "https://cdn.example/soundfonts.json") {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            entries: [
+              { id: "expub/erhu/0-0-erhu", kind: "sf2", file: "banks/erhu/erhu.sf3" },
+              { id: "expub/piano/0-0-piano", kind: "sf2", file: "banks/piano/piano.sf3" },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === "/soundfonts/banks/erhu/erhu.sf3") {
+        return new Response(erhuBytes, { status: 200 })
+      }
+      if (url === "https://cdn.example/banks/piano/piano.sf3") {
+        return new Response(pianoBytes, { status: 200 })
+      }
+      return new Response("not found", { status: 404 })
+    }) as unknown as typeof fetch
+
+    // 1. Pure Web browser: skips `tauriLocal`, hits `localManifestUrl` (web-local) -> CDN cleanly!
+    const webAttempts: Array<{ origin?: string; isOk: boolean }> = []
+    const webLib = createSoundFontLibrary({ fetcher: mockFetch, cache: new MemorySoundBankCache() })
+    await webLib.loadManifest({
+      tauriLocal: { baseDir: "resource", manifestPath: "soundfonts/soundfonts.json" },
+      localManifestUrl: "/soundfonts/soundfonts.json",
+      fallbackManifestUrls: ["https://cdn.example/soundfonts.json"],
+      onManifestAttempt: (a) => {
+        webAttempts.push({ origin: a.origin, isOk: a.isOk })
+      },
+    })
+    expect(webAttempts).toEqual([
+      { origin: "web-local", isOk: true },
+      { origin: "cdn", isOk: true },
+    ])
+    expect(webLib.get("expub/erhu/0-0-erhu")?.url).toBe("/soundfonts/banks/erhu/erhu.sf3")
+    expect(webLib.get("expub/erhu/0-0-erhu")?.filePath).toBeUndefined()
+
+    // 2. Tauri 2 native runtime: hits `plugin:midistage|resolve_soundfont_manifest` FIRST,
+    //    registers bundled SoundFont directly via `register_soundfont_file` (zero HTTP fetch!),
+    //    and falls back to HTTP/CDN bytes if native file fails!
+    webFetched.length = 0
+    // eslint-disable-next-line max-params -- Tauri 2 invoke(cmd, args) runtime mock
+    const mockTauriInvoke = (async (cmd: string, args?: unknown) => {
+      tauriCalls.push({ cmd, args })
+      if (cmd === "plugin:midistage|init_audio") {
+        return { isReady: true, sampleRate: 48_000, attempts: [{ backend: "cpal", isOk: true }] }
+      }
+      if (cmd === "plugin:midistage|init_midi") {
+        return { isReady: false, ports: [], attempts: [] }
+      }
+      if (cmd === "plugin:midistage|resolve_soundfont_manifest") {
+        return {
+          manifestPath: "C:\\App\\resources\\soundfonts\\soundfonts.json",
+          baseDir: "resource",
+          manifest: {
+            version: 1,
+            entries: [
+              { id: "expub/erhu/0-0-erhu", kind: "sf2", file: "banks/erhu/erhu.sf3" },
+            ],
+          },
+          resolvedFiles: {
+            "expub/erhu/0-0-erhu": "C:\\App\\resources\\soundfonts\\banks\\erhu\\erhu.sf3",
+          },
+        }
+      }
+      if (cmd === "plugin:midistage|has_soundfont") {
+        return false
+      }
+      if (cmd === "plugin:midistage|register_soundfont_file") {
+        if (shouldFailNativeFile) {
+          throw new Error("simulated missing resource file on disk")
+        }
+        const payload = args as { id: string; filePath: string }
+        return {
+          id: payload.id,
+          kind: "sf2",
+          sha256: "native",
+          approxBytes: 1234,
+          presetCount: 1,
+          isReusedFromCache: false,
+        }
+      }
+      if (cmd === "plugin:midistage|register_soundfont_bytes") {
+        return {
+          id: "expub/erhu/0-0-erhu",
+          kind: "sf2",
+          sha256: "fallback-bytes",
+          approxBytes: erhuBytes.byteLength,
+          presetCount: 1,
+          isReusedFromCache: false,
+        }
+      }
+      return void 0
+    }) as unknown as TauriInvokeFn
+
+    const tauriLib = createSoundFontLibrary({ fetcher: mockFetch, cache: new MemorySoundBankCache() })
+    const tauriPlayer = await createPlayer({
+      tauriInvoke: mockTauriInvoke,
+      soundFontLibrary: tauriLib,
+    })
+
+    const tauriAttempts: Array<{ origin?: string; isOk: boolean }> = []
+    await tauriPlayer.loadSoundFontManifest({
+      tauriLocal: { baseDir: "resource", manifestPath: "soundfonts/soundfonts.json" },
+      localManifestUrl: "/soundfonts/soundfonts.json",
+      fallbackManifestUrls: ["https://cdn.example/soundfonts.json"],
+      onManifestAttempt: (a) => {
+        tauriAttempts.push({ origin: a.origin, isOk: a.isOk })
+      },
+    })
+    expect(tauriAttempts).toEqual([
+      { origin: "tauri-native", isOk: true },
+      { origin: "web-local", isOk: true },
+      { origin: "cdn", isOk: true },
+    ])
+
+    const erhuSrc = tauriLib.get("expub/erhu/0-0-erhu")
+    expect(erhuSrc?.filePath).toBe("C:\\App\\resources\\soundfonts\\banks\\erhu\\erhu.sf3")
+    expect(erhuSrc?.url).toBe("/soundfonts/banks/erhu/erhu.sf3")
+    expect(erhuSrc?.fallbackUrls).toEqual(["https://cdn.example/banks/erhu/erhu.sf3"])
+
+    // Load bundled erhu -> hits native zero-copy `register_soundfont_file`, NOT web fetch!
+    const nativeInfo = await tauriPlayer.loadSoundFont(erhuSrc!)
+    expect(nativeInfo.sha256).toBe("native")
+    expect(webFetched).not.toContain("/soundfonts/banks/erhu/erhu.sf3")
+
+    // Simulate missing disk resource -> seamlessly recovers via WebView/CDN bytes!
+    shouldFailNativeFile = true
+    const recoveredInfo = await tauriPlayer.loadSoundFont(erhuSrc!)
+    expect(recoveredInfo.sha256).toBe("fallback-bytes")
+    expect(webFetched).toContain("/soundfonts/banks/erhu/erhu.sf3")
+    await tauriPlayer.dispose()
   })
 
   it("enforces pure web source isolation (zero @tauri-apps and zero SharedArrayBuffer)", () => {

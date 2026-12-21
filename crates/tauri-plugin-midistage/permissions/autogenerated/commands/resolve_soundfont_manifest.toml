@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-resolve-soundfont-manifest"
+description = "Enables the resolve_soundfont_manifest command without any pre-configured scope."
+commands.allow = ["resolve_soundfont_manifest"]
+
+[[permission]]
+identifier = "deny-resolve-soundfont-manifest"
+description = "Denies the resolve_soundfont_manifest command without any pre-configured scope."
+commands.deny = ["resolve_soundfont_manifest"]

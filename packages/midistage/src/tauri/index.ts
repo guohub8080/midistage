@@ -19,6 +19,7 @@ import type {
   PlayheadListener,
   PlayheadSnapshot,
   RegisteredSoundFontInfo,
+  ResolvedNativeManifestResult,
   SampleZoneLoadOptions,
   SlotBudgetOptions,
   SlotMemoryStats,
@@ -27,6 +28,7 @@ import type {
   SoundFontSource,
   TauriInvokeFn,
   TauriInvokeOptions,
+  TauriLocalManifestOptions,
   TrackMuteOptions,
   TrackSoloOptions,
 } from "../types.js"
@@ -188,10 +190,23 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     opts.soundBankProvider,
     new NullSoundBankProvider(),
   )
-  const library = defaultTo(
-    opts.soundFontLibrary,
-    createSoundFontLibrary({ resolveAssetUrl: opts.resolveAssetUrl }),
-  )
+  const resolveNativeManifest = (
+    nativeOpts: TauriLocalManifestOptions,
+  ): Promise<ResolvedNativeManifestResult> =>
+    invoke<ResolvedNativeManifestResult>("plugin:midistage|resolve_soundfont_manifest", {
+      baseDir: defaultTo(nativeOpts.baseDir, "resource"),
+      manifestPath: nativeOpts.manifestPath,
+    })
+
+  const library = isNotNil(opts.soundFontLibrary)
+    ? opts.soundFontLibrary
+    : createSoundFontLibrary({
+        resolveAssetUrl: opts.resolveAssetUrl,
+        resolveNativeManifest,
+      })
+  if (isNotNil(opts.soundFontLibrary)) {
+    library.setNativeManifestResolver(resolveNativeManifest)
+  }
   const listeners = new Set<PlayheadListener>()
   const pollMs = defaultTo(opts.playheadPollIntervalMs, 33)
   let pollTimer: ReturnType<typeof setInterval> | undefined = void 0
@@ -247,10 +262,25 @@ export async function createTauriPlayer(options?: TauriPlayerOptions): Promise<P
     }
 
     if (kind === "sf2" && isNotNil(source.filePath)) {
-      return invoke<RegisteredSoundFontInfo>("plugin:midistage|register_soundfont_file", {
-        id,
-        filePath: source.filePath,
-      })
+      try {
+        return await invoke<RegisteredSoundFontInfo>("plugin:midistage|register_soundfont_file", {
+          id,
+          filePath: source.filePath,
+        })
+      } catch (nativeErr: unknown) {
+        const hasFallbackList =
+          isNotNil(source.fallbackUrls) && source.fallbackUrls.length > 0
+        const hasFallback = isNotNil(source.bytes)
+          ? true
+          : isNotNil(source.url)
+            ? true
+            : hasFallbackList
+              ? true
+              : isFunction(source.load)
+        if (!hasFallback) {
+          throw nativeErr
+        }
+      }
     }
 
     if (kind === "sample") {

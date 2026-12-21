@@ -174,28 +174,70 @@ export interface SoundAssetManifest {
   entries: SoundAssetManifestEntry[]
 }
 
+export type TauriAssetBaseDir =
+  | "resource"
+  | "appData"
+  | "appLocalData"
+  | "appCache"
+  | "absolute"
+
+export interface TauriLocalManifestOptions {
+  /**
+   * Tauri 2 native base directory where offline assets are bundled (default `"resource"`).
+   * Resolved cross-platform in Rust via `tauri::path::BaseDirectory` + `std::path::Path`.
+   */
+  baseDir?: TauriAssetBaseDir
+  /**
+   * Relative manifest path inside `baseDir` (e.g. `"soundfonts/soundfonts.json"`),
+   * or an absolute host path when `baseDir === "absolute"`.
+   */
+  manifestPath: string
+}
+
+export interface ResolvedNativeManifestResult {
+  manifestPath: string
+  baseDir: string
+  manifest: SoundAssetManifest
+  /** Map of entry `id` -> OS-native file path verified to exist on disk. */
+  resolvedFiles: Record<string, string>
+}
+
+export type NativeManifestResolver = (
+  options: TauriLocalManifestOptions,
+) => Promise<ResolvedNativeManifestResult>
+
+export type SoundAssetManifestOrigin = "tauri-native" | "web-local" | "cdn"
+
 export interface SoundAssetManifestAttempt {
   url: string
   isLocal: boolean
+  origin?: SoundAssetManifestOrigin
   isOk: boolean
   reason?: string
 }
 
 /**
- * Local-first -> CDN-fallback layered manifest loader input.
- * Loads locally bundled static assets first (0 ms offline), then merges unbundled entries
- * and attaches fallback CDN URLs from the first reachable fallback mirror.
+ * Environment-aware local-first -> CDN-fallback layered manifest loader input.
+ * - Inside Tauri 2: attempts `tauriLocal` first (native Rust disk read via `BaseDirectory` + `std::path`,
+ *   zero HTTP fetch & zero IPC byte copy), then falls back to WebView `localManifestUrl` / `webLocalManifestUrl`,
+ *   then merges `fallbackManifestUrls`.
+ * - Inside pure Web browsers: skips `tauriLocal` automatically, loads `localManifestUrl` / `webLocalManifestUrl`
+ *   first, then merges `fallbackManifestUrls`.
  */
 export interface LayeredSoundAssetManifestInput {
-  /** Locally bundled manifest URL (e.g. `"/soundfonts/soundfonts.json"`). Missing file degrades gracefully to fallback mirrors. */
+  /** Tauri 2 native offline bundle location (e.g. `{ baseDir: "resource", manifestPath: "soundfonts/soundfonts.json" }`). */
+  tauriLocal?: TauriLocalManifestOptions
+  /** Web / Browser / ExPubBook static offline manifest URL (e.g. `"/soundfonts/soundfonts.json"`). */
   localManifestUrl?: string | URL
+  /** Optional explicit Web alias for `localManifestUrl` (when distinguishing alongside `tauriLocal`). */
+  webLocalManifestUrl?: string | URL
   /** Optional in-memory locally bundled manifest object. */
   localManifest?: SoundAssetManifest
   /** Optional base URL prefix for `localManifest` entries (e.g. `"/soundfonts/"`). */
   localBaseUrl?: string
   /** Ordered fallback CDN manifest URLs (e.g. R2 -> Cloudflare Pages -> jsDelivr). */
   fallbackManifestUrls?: readonly (string | URL)[]
-  /** Optional diagnostic callback reporting each local / fallback manifest load attempt. */
+  /** Optional diagnostic callback reporting each native / web-local / fallback manifest load attempt. */
   onManifestAttempt?: (attempt: SoundAssetManifestAttempt) => void
 }
 
