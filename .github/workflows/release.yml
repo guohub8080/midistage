@@ -48,7 +48,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          registry-url: "https://registry.npmjs.org"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -93,11 +92,3 @@ jobs:
           git push --force origin "refs/tags/${{ steps.meta.outputs.dist_tag }}"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish to npm registry (when NPM_TOKEN secret is configured)
-        if: ${{ env.HAS_NPM_TOKEN == 'true' }}
-        working-directory: packages/midistage
-        env:
-          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public

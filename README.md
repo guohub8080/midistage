@@ -13,7 +13,20 @@
 ## 快速上手（零配置，直接出声）
 
 ```bash
-pnpm add midistage
+# JS / TS（从 GitHub 预构建分发安装，免装 Rust 工具链；首次推送 v* tag 后可用）
+pnpm add github:guohub8080/midistage#dist-v0.1.0   # 锁定版本（推荐）
+# 或跟随最新预构建快照：
+pnpm add github:guohub8080/midistage#dist
+# 或直接安装 GitHub Release 产物：
+pnpm add https://github.com/guohub8080/midistage/releases/download/v0.1.0/midistage-0.1.0.tgz
+```
+
+Rust / Tauri 项目直接在 `Cargo.toml` 中通过 Git 引用（无需 crates.io）：
+
+```toml
+tauri-plugin-midistage = { git = "https://github.com/guohub8080/midistage.git", tag = "v0.1.0" }
+# 或纯 Rust 核心：
+midistage-core = { git = "https://github.com/guohub8080/midistage.git", tag = "v0.1.0" }
 ```
 
 无需下载任何 SoundFont，无需配置 CDN，直接填自带的 `midistage/*` ID 就能立刻演奏完整乐队：
