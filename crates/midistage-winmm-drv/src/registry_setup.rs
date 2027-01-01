@@ -1,4 +1,5 @@
 use std::env;
+#[cfg(windows)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -16,6 +17,7 @@ const PORT_NAME_VALUE: &str = "PortName";
 #[cfg(windows)]
 const DRIVER_FILENAME_MARKER: &str = "midistage_winmm";
 const INSTALL_DIR_NAME: &str = "MidiStage";
+#[cfg(windows)]
 const OLD_DLL_FILENAME: &str = "midistage_winmm.old.dll";
 #[cfg(all(windows, not(midistage_winmm_dll_only)))]
 const STAGED_DLL_FILENAME: &str = "midistage_winmm_setup.dll";
@@ -84,6 +86,7 @@ fn decode_hex_nibble(b: u8) -> Result<u8, String> {
 
 /// Writes DLL bytes to `dest`, skipping unchanged files and gracefully rotating locked files so
 /// upgrading while an external DAW is open still succeeds cleanly.
+#[cfg(windows)]
 pub(crate) fn write_dll_bytes_resilient(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("embedded WinMM driver DLL bytes are empty".to_owned());
@@ -147,6 +150,7 @@ pub(crate) fn copy_and_install_driver_from_file(
 }
 
 /// Removes `Drivers32` registration and performs best-effort cleanup of the installed DLL file.
+#[cfg(windows)]
 pub(crate) fn uninstall_driver_and_cleanup() -> Result<WinmmDriverStatus, String> {
     let _ = uninstall_driver()?;
     let dest = default_installed_dll_path();
